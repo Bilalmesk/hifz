@@ -1,0 +1,208 @@
+/// Property tests: the same rule, over random tree pairs rather than the model's fixed world.
+///
+/// The model checker proves the rule over every world it can build from four paths. These trials
+/// are the other direction: trees of up to six paths, random kinds, sizes and times, random
+/// exclusion rules, checked by a second, independently written reading of what an exclusion
+/// protects. Evidence, not proof: the README says so.
+namespace hifz.properties_tests
+
+/// The paths a random tree is drawn from, parents before children.
+const POOL: u64 = 6
+
+/// The path at `i`.
+fn pool_path(i: u64) -> str {
+    match (i) {
+        0u64 => "a",
+        1u64 => "a/b",
+        2u64 => "a/b/c",
+        3u64 => "a/.mark",
+        4u64 => "a/b/.mark",
+        _ => "top.txt",
+    }
+}
+
+/// The index of the parent of `i`, or `.None` at the top level.
+fn pool_parent(i: u64) -> Option<u64> {
+    match (i) {
+        1u64 => .Some(0u64),
+        2u64 => .Some(1u64),
+        3u64 => .Some(0u64),
+        4u64 => .Some(1u64),
+        _ => Option<u64>.None,
+    }
+}
+
+/// `path` names `dir` or sits underneath it, compared one component at a time.
+///
+/// This is the specification's own reading of containment, written apart from the core's.
+fn names(path: str, dir: str) -> bool {
+    let whole: Vec<str> = std.text.split(path, "/")
+    let part: Vec<str> = std.text.split(dir, "/")
+    if part.len() > whole.len() { return false }
+    for i in 0..part.len() {
+        if whole[i] != part[i] { return false }
+    }
+    true
+}
+
+/// The entries of a tree, each with its parent recorded as a directory.
+fn ensure_parents(i: u64, mut out: Vec<hifz.plan.Entry>) {
+    match (pool_parent(i)) {
+        .Some(p) => {
+            let found: bool = false
+            for k in 0..out.len() {
+                if out[k].path == pool_path(p) { found = true }
+            }
+            if !found {
+                ensure_parents(p, mut out)
+                out.push(hifz.plan.Entry { path: pool_path(p).clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 })
+            } else {
+                for k in 0..out.len() {
+                    if out[k].path == pool_path(p) {
+                        out[k] = hifz.plan.Entry { path: pool_path(p).clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// A random tree: every path present or absent, directories where a child needs one, random sizes
+/// and modification times.
+fn random_tree(mut t: std.Tape) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    for i in 0..POOL {
+        if !t.bool() { continue }
+        ensure_parents(i, mut out)
+        let dir: bool = t.bool()
+        let kind: hifz.plan.Kind = if dir { hifz.plan.Kind.Dir } else { hifz.plan.Kind.File }
+        let size: u64 = t.uint_span(0u64, 3u64)
+        let mtime: i64 = t.int_span(0i64, 3i64)
+        out.push(hifz.plan.Entry { path: pool_path(i).clone(), kind, size, mtime })
+    }
+    out
+}
+
+/// Random exclusion rules: zero to two markers, zero to two excluded paths.
+fn random_rules(mut t: std.Tape) -> hifz.plan.Rules {
+    let markers: Vec<str> = []
+    let names_out: Vec<str> = []
+    let marker_count: u64 = t.pick(3u64)
+    for k in 0..marker_count {
+        if k == 0u64 { markers.push(".mark") } else { markers.push(".keep") }
+    }
+    let exclude_count: u64 = t.pick(3u64)
+    for k in 0..exclude_count {
+        let pick: u64 = t.pick(4u64)
+        names_out.push(pool_path(pick).clone())
+    }
+    hifz.plan.Rules { exclude_if_present: markers, exclude: names_out }
+}
+
+/// The directories that hold a marker in `entries`, under `rules`.
+fn marker_dirs(entries: [hifz.plan.Entry], rules: hifz.plan.Rules) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].kind is hifz.plan.Kind.Dir { continue }
+        let leaf: str = leaf_of(entries[i].path)
+        for m in 0..rules.exclude_if_present.len() {
+            if leaf == rules.exclude_if_present[m] {
+                out.push(hifz.plan.parent_of(entries[i].path))
+            }
+        }
+    }
+    out
+}
+
+/// The last component of `path`.
+fn leaf_of(path: str) -> str {
+    let parts: Vec<str> = std.text.split(path, "/")
+    if parts.len() == 0u64 { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// The specification: an entry is protected when an `--exclude` rule names it or an ancestor, or
+/// when it sits in a directory that holds a marker in either tree.
+fn spec_protected(path: str, src: [hifz.plan.Entry], dst: [hifz.plan.Entry], rules: hifz.plan.Rules) -> bool {
+    for i in 0..rules.exclude.len() {
+        if names(path, rules.exclude[i]) { return true }
+    }
+    let dirs: Vec<str> = marker_dirs(src, rules)
+    let below: Vec<str> = marker_dirs(dst, rules)
+    for i in 0..below.len() {
+        dirs.push(below[i].clone())
+    }
+    for i in 0..dirs.len() {
+        if names(path, dirs[i]) { return true }
+    }
+    false
+}
+
+/// `path` appears in `entries`.
+fn present(path: str, entries: [hifz.plan.Entry]) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].path == path { return true }
+    }
+    false
+}
+
+/// The destination left after applying every `Delete` line of `acts`.
+fn apply(acts: [hifz.plan.Action], dst: [hifz.plan.Entry]) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    for i in 0..dst.len() {
+        let gone: bool = false
+        for a in 0..acts.len() {
+            if acts[a].op == hifz.plan.Op.Delete && names(dst[i].path, acts[a].path) {
+                gone = true
+            }
+        }
+        if !gone { out.push(dst[i].clone()) }
+    }
+    out
+}
+
+test "no random tree pair loses a protected entry" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let src: Vec<hifz.plan.Entry> = random_tree(mut t)
+        let dst: Vec<hifz.plan.Entry> = random_tree(mut t)
+        let rules: hifz.plan.Rules = random_rules(mut t)
+        let acts: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, rules)
+        let after: Vec<hifz.plan.Entry> = apply(acts, dst)
+        let ok: bool = true
+        for i in 0..acts.len() {
+            if acts[i].op == hifz.plan.Op.Delete {
+                if spec_protected(acts[i].path, src, dst, rules) { ok = false }
+                for j in 0..dst.len() {
+                    if dst[j].path != acts[i].path && names(dst[j].path, acts[i].path) {
+                        if spec_protected(dst[j].path, src, dst, rules) { ok = false }
+                    }
+                }
+            }
+        }
+        for i in 0..dst.len() {
+            if spec_protected(dst[i].path, src, dst, rules) && !present(dst[i].path, after) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+/// A property test that passes because the trials never produce a protected entry would prove
+/// nothing. This counts how often they do.
+test "the trials are not vacuous" (seed: u64, mut t: std.Tape) {
+    let hits: u64 = 0
+    let worlds: u64 = 0
+    for k in 0..50 {
+        let src: Vec<hifz.plan.Entry> = random_tree(mut t)
+        let dst: Vec<hifz.plan.Entry> = random_tree(mut t)
+        let rules: hifz.plan.Rules = random_rules(mut t)
+        worlds += 1
+        for i in 0..dst.len() {
+            if spec_protected(dst[i].path, src, dst, rules) { hits += 1 }
+        }
+    }
+    dbg("protected destination entries: ${hits} over ${worlds} worlds (seed ${seed})")
+    assert hits > 0u64
+}

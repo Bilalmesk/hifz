@@ -1,0 +1,104 @@
+namespace hifz.plan_tests
+
+fn f(path: str, size: u64, mtime: i64) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.File, size, mtime }
+}
+
+fn d(path: str) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.Dir, size: 0, mtime: 0 }
+}
+
+fn no_rules() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+}
+
+fn marker_rules() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] }
+}
+
+test "parents and containment" {
+    assert hifz.plan.parent_of("a/b/c") == "a/b"
+    assert hifz.plan.parent_of("a") == ""
+    assert hifz.plan.within("a/b", "a")
+    assert hifz.plan.within("a", "a")
+    assert !hifz.plan.within("ab", "a")
+    assert hifz.plan.within("anything", "")
+}
+
+test "an excluded directory is kept, not deleted" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/a.jpg", 10, 1), f("photos/.nobackup", 0, 1)]
+    let out = hifz.plan.plan(src, dst, marker_rules())
+    assert hifz.plan.count(out, hifz.plan.Op.Delete) == 0
+    assert hifz.plan.count(out, hifz.plan.Op.Keep) == 3
+}
+
+test "an unexcluded destination file is deleted" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [f("old.txt", 3, 5)]
+    let out = hifz.plan.plan(src, dst, no_rules())
+    assert hifz.plan.count(out, hifz.plan.Op.Delete) == 1
+}
+
+fn exclude_rules(path: str) -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [], exclude: [path.clone()] }
+}
+
+fn find(acts: [hifz.plan.Action], path: str) -> hifz.plan.Action {
+    for i in 0..acts.len() {
+        if acts[i].path == path {
+            return hifz.plan.Action { path: acts[i].path.clone(), op: acts[i].op, reason: acts[i].reason.clone() }
+        }
+    }
+    hifz.plan.Action { path: path.clone(), op: hifz.plan.Op.Skip, reason: "missing from the plan" }
+}
+
+test "the rclone case: a marker in the source protects the destination directory" {
+    let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0, 1)]
+    let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4, 9)]
+    let out = hifz.plan.plan(src, dst, marker_rules())
+    assert hifz.plan.count(out, hifz.plan.Op.Delete) == 0
+    assert find(out, "photos").op == hifz.plan.Op.Keep
+    assert find(out, "photos/c.jpg").op == hifz.plan.Op.Keep
+}
+
+test "a directory holding an excluded entry is not deleted" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/keep.txt", 1, 1), f("photos/old.txt", 1, 1)]
+    let out = hifz.plan.plan(src, dst, exclude_rules("photos/keep.txt"))
+    assert find(out, "photos").op == hifz.plan.Op.Keep
+    assert find(out, "photos/keep.txt").op == hifz.plan.Op.Keep
+    assert find(out, "photos/old.txt").op == hifz.plan.Op.Delete
+}
+
+test "an exclusion deep inside an unprotected directory keeps the whole path" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [d("a"), d("a/b"), f("a/b/c", 1, 1)]
+    let out = hifz.plan.plan(src, dst, exclude_rules("a/b/c"))
+    assert hifz.plan.count(out, hifz.plan.Op.Delete) == 0
+    assert find(out, "a").op == hifz.plan.Op.Keep
+}
+
+test "a deleted directory gets one line, not one per child" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [d("junk"), f("junk/old.bin", 2, 2), f("junk/more.bin", 3, 3)]
+    let out = hifz.plan.plan(src, dst, no_rules())
+    assert hifz.plan.count(out, hifz.plan.Op.Delete) == 1
+    assert find(out, "junk").op == hifz.plan.Op.Delete
+}
+
+test "identical files are skipped and changed files are copied" {
+    let src: Vec<hifz.plan.Entry> = [f("same.txt", 3, 7), f("changed.txt", 4, 8)]
+    let dst: Vec<hifz.plan.Entry> = [f("same.txt", 3, 7), f("changed.txt", 4, 9)]
+    let out = hifz.plan.plan(src, dst, no_rules())
+    assert find(out, "same.txt").op == hifz.plan.Op.Skip
+    assert find(out, "changed.txt").op == hifz.plan.Op.Copy
+}
+
+test "an empty exclusion list protects nothing" {
+    let src: Vec<hifz.plan.Entry> = []
+    let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/a.jpg", 1, 1)]
+    let out = hifz.plan.plan(src, dst, no_rules())
+    assert hifz.plan.count(out, hifz.plan.Op.Keep) == 0
+    assert find(out, "photos").op == hifz.plan.Op.Delete
+}

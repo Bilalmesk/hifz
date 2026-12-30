@@ -1,0 +1,290 @@
+/// The model checked proof of the exclusion rule.
+///
+/// The model is a small world with a fixed set of paths. The checker builds a source tree and a
+/// destination tree entry by entry, freezes them, and then applies the plan the core returns, one
+/// line at a time, in every order. Two invariants are checked in every reachable state:
+///
+/// - `delete_planned_for_protected`: the plan proposes deleting a path an exclusion protects.
+/// - `protected_deleted`: a path an exclusion protected when the plan was made is gone.
+///
+/// The protection these invariants use is written here, in the specification, and not read from
+/// the core: the core decides with paths and strings, the specification decides with bit masks and
+/// fixed indices. That independence is what makes the check worth running.
+namespace hifz.proof
+
+/// The paths of the modelled world.
+const NPATH: u64 = 4
+
+/// The path at index `i`.
+priv fn path_name(i: u64) -> str {
+    match (i) {
+        0u64 => "photos",
+        1u64 => "photos/keep.txt",
+        2u64 => "photos/.nobackup",
+        _ => "notes.txt",
+    }
+}
+
+/// The index of the parent of `i`, or `.None` at the top level.
+priv fn parent_index(i: u64) -> Option<u64> {
+    match (i) {
+        1u64 => .Some(0u64),
+        2u64 => .Some(0u64),
+        _ => Option<u64>.None,
+    }
+}
+
+/// `i` may be placed in `mask`: the top level is always open, a child only under a directory.
+priv fn can_place(mask: u64, i: u64) -> bool {
+    match (parent_index(i)) {
+        .Some(p) => kind_code(mask, p) == 2u64,
+        .None => true,
+    }
+}
+
+/// `j` sits directly under `i`.
+priv fn is_child(j: u64, i: u64) -> bool {
+    match (parent_index(j)) {
+        .Some(p) => p == i,
+        .None => false,
+    }
+}
+
+/// The kind code at `i`: 0 absent, 1 file, 2 directory.
+priv fn kind_code(mask: u64, i: u64) -> u64 {
+    (mask >> (i * 2u64)) & 3u64
+}
+
+/// `mask` with the kind at `i` set to `k`.
+priv fn set_code(mask: u64, i: u64, k: u64) -> u64 {
+    let shift: u64 = i * 2u64
+    (mask & ~(3u64 << shift)) | (k << shift)
+}
+
+/// `mask` with `i` set to `k`, and the children of `i` cleared when `i` is no longer a directory.
+priv fn place(mask: u64, i: u64, k: u64) -> u64 {
+    let out: u64 = set_code(mask, i, k)
+    if k == 2u64 { return out }
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out = set_code(out, j, 0u64)
+        }
+    }
+    out
+}
+
+/// `mask` with `i` and everything under it removed.
+priv fn clear_below(mask: u64, i: u64) -> u64 {
+    let out: u64 = set_code(mask, i, 0u64)
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out = set_code(out, j, 0u64)
+        }
+    }
+    out
+}
+
+/// The bits of `i` and everything under it.
+priv fn subtree_bits(i: u64) -> u64 {
+    let out: u64 = 1u64 << i
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out |= 1u64 << j
+        }
+    }
+    out
+}
+
+/// The rules of variant `v`.
+priv fn rules_of(v: u8) -> hifz.plan.Rules {
+    match (v) {
+        0u8 => hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] },
+        1u8 => hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: ["notes.txt"] },
+        _ => hifz.plan.Rules { exclude_if_present: [], exclude: ["photos/keep.txt"] },
+    }
+}
+
+/// The number of rule variants the model starts from.
+priv fn rule_count() -> u8 {
+    3u8
+}
+
+/// The tree `mask` describes, as entries for the core.
+priv fn entries_of(mask: u64) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    for i in 0..NPATH {
+        let k: u64 = kind_code(mask, i)
+        if k == 0u64 { continue }
+        let kind: hifz.plan.Kind = if k == 2u64 { hifz.plan.Kind.Dir } else { hifz.plan.Kind.File }
+        out.push(hifz.plan.Entry { path: path_name(i).clone(), kind, size: 1u64, mtime: 1i64 })
+    }
+    out
+}
+
+/// The index of the path named `path`, or `.None`.
+priv fn index_of(path: str) -> Option<u64> {
+    for i in 0..NPATH {
+        if path_name(i) == path {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// The op code the plan carries for `i`: 0 none, 1 copy, 2 skip, 3 delete, 4 keep.
+priv fn plan_op(plan: u64, i: u64) -> u64 {
+    (plan >> (i * 3u64)) & 7u64
+}
+
+/// `plan` with the op code for `i` set to `op`.
+priv fn set_op(plan: u64, i: u64, op: u64) -> u64 {
+    let shift: u64 = i * 3u64
+    (plan & ~(7u64 << shift)) | (op << shift)
+}
+
+/// The code of one core op.
+priv fn op_code(op: hifz.plan.Op) -> u64 {
+    match (op) {
+        hifz.plan.Op.Copy => 1u64,
+        hifz.plan.Op.Skip => 2u64,
+        hifz.plan.Op.Delete => 3u64,
+        hifz.plan.Op.Keep => 4u64,
+    }
+}
+
+/// The core's plan for the world, encoded three bits per path.
+priv fn encode(actions: [hifz.plan.Action]) -> u64 {
+    let bits: u64 = 0u64
+    for a in 0..actions.len() {
+        match (index_of(actions[a].path)) {
+            .Some(i) => { bits = set_op(bits, i, op_code(actions[a].op)) },
+            .None => (),
+        }
+    }
+    bits
+}
+
+/// The specification's answer: is `i` protected from deletion in this world?
+///
+/// `--exclude` protects the path it names. A marker protects the directory that holds it and
+/// everything inside, and the marker counts in either tree: one that exists only in the source
+/// protects the destination directory just as much as one that exists in both.
+priv fn spec_protected(i: u64, src: u64, dst: u64, rules: u8) -> bool {
+    if spec_excluded(i, rules) { return true }
+    let inside: bool = i == 0u64 || i == 1u64 || i == 2u64
+    inside && spec_has_markers(rules) && (has_marker(src) || has_marker(dst))
+}
+
+/// Rule variant `v` carries a marker name at all.
+priv fn spec_has_markers(v: u8) -> bool {
+    v == 0u8 || v == 1u8
+}
+
+/// The specification's reading of `--exclude` for rule variant `v`.
+priv fn spec_excluded(i: u64, rules: u8) -> bool {
+    match (rules) {
+        1u8 => i == 3u64,
+        2u8 => i == 1u64,
+        _ => false,
+    }
+}
+
+/// Directory `photos` holds a marker file in `mask`.
+priv fn has_marker(mask: u64) -> bool {
+    kind_code(mask, 0u64) == 2u64 && kind_code(mask, 2u64) == 1u64
+}
+
+/// The bits of every path the destination holds and the specification protects.
+///
+/// Only the destination can be deleted from, so only a protected entry that exists there is at
+/// risk; a protected path that exists in the source alone cannot be removed by any delete. An
+/// exclusion covers entries, not names: a path in neither tree is not in the set.
+priv fn spec_frozen(src: u64, dst: u64, rules: u8) -> u64 {
+    let out: u64 = 0u64
+    for i in 0..NPATH {
+        if kind_code(dst, i) != 0u64 && spec_protected(i, src, dst, rules) {
+            out |= 1u64 << i
+        }
+    }
+    out
+}
+
+/// A plausible wrong engine: protection read from the destination tree only.
+///
+/// This is the shape of the rclone bug the project exists for. A directory that holds a marker in
+/// the source but not yet at the destination looks unprotected at the destination, so the engine
+/// deletes it, and the marker and everything beside it go with it.
+priv fn buggy_plan(src: u64, dst: u64, rules: u8) -> u64 {
+    let bits: u64 = 0u64
+    let covered: u64 = 0u64
+    for i in 0..NPATH {
+        if covered & (1u64 << i) != 0u64 { continue }
+        let in_src: bool = kind_code(src, i) != 0u64
+        let in_dst: bool = kind_code(dst, i) != 0u64
+        if in_src && in_dst { continue }
+        if in_src {
+            bits = set_op(bits, i, 1u64)
+        } else if in_dst {
+            if !buggy_protected(i, dst, rules) {
+                bits = set_op(bits, i, 3u64)
+                covered |= subtree_bits(i)
+            }
+        }
+    }
+    bits
+}
+
+/// The mutant's protection: the destination tree only.
+priv fn buggy_protected(i: u64, dst: u64, rules: u8) -> bool {
+    if spec_excluded(i, rules) { return true }
+    let inside: bool = i == 0u64 || i == 1u64 || i == 2u64
+    inside && spec_has_markers(rules) && has_marker(dst)
+}
+
+/// The world the checker walks.
+@derive(Eq, Hash, Copy)
+struct W {
+    src: u64,
+    dst: u64,
+    rules: u8,
+    phase: u8,
+    frozen: u64,
+    plan: u64,
+    done: u64,
+    killed: u64,
+}
+
+/// One step of the world.
+@derive(Eq, Hash, Copy)
+enum Act {
+    Src { i: u8, kind: u8 },
+    Dst { i: u8, kind: u8 },
+    Freeze,
+    Exec { i: u8 },
+}
+
+/// Which engine the model runs: the real core, or the destination-only mutant.
+@derive(Copy)
+struct HifzModel {
+    variant: u8,
+}
+
+/// The kind code of `i` in the source tree of `s`.
+priv fn src_kind(s: W, i: u64) -> u64 {
+    kind_code(s.src, i)
+}
+
+/// Whether the plan has an unexecuted line for `i`.
+priv fn pending(s: W, i: u64) -> bool {
+    plan_op(s.plan, i) != 0u64 && (s.done & (1u64 << i)) == 0u64
+}
+
+/// The plan this engine makes for `s`.
+priv fn engine_plan(m: HifzModel, s: W) -> u64 {
+    if m.variant == 1u8 {
+        buggy_plan(s.src, s.dst, s.rules)
+    } else {
+        let actions: Vec<hifz.plan.Action> = hifz.plan.plan(entries_of(s.src), entries_of(s.dst), rules_of(s.rules))
+        encode(actions)
+    }
+}

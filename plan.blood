@@ -1,0 +1,257 @@
+/// The decision core: a pure function from two tree snapshots and the exclusion rules in force
+/// to a list of actions with a reason for each. No file system, no clock, no environment.
+namespace hifz.plan
+
+/// What a path names.
+@derive(Eq, Copy)
+pub enum Kind { File, Dir }
+
+/// One entry of a tree snapshot, keyed by its path relative to the root.
+pub struct Entry {
+    pub path: str,
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// The exclusion rules in force for a run.
+///
+/// - `exclude_if_present`: marker names. A directory holding a marker of this name, in either
+///   tree, is excluded together with everything under it (`rclone --exclude-if-present`).
+/// - `exclude`: paths excluded outright, with everything under them.
+pub struct Rules {
+    pub exclude_if_present: Vec<str>,
+    pub exclude: Vec<str>,
+}
+
+/// What the plan says to do with one path.
+@derive(Eq, Copy)
+pub enum Op { Copy, Skip, Delete, Keep }
+
+/// One line of the plan.
+pub struct Action {
+    pub path: str,
+    pub op: Op,
+    pub reason: str,
+}
+
+/// `dir` joined with `name`, without a leading separator at the root.
+pub fn join(dir: str, name: str) -> str {
+    if dir.len() == 0 { name.clone() } else { "${dir}/${name}" }
+}
+
+/// Every component of `path` but the last, or `""` for a top-level path.
+pub fn parent_of(path: str) -> str {
+    let parts: Vec<str> = std.text.split(path, "/")
+    if parts.len() <= 1 { return "" }
+    let out: str = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { out.push("/") }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// `path` is `dir` itself or sits underneath it.
+pub fn within(path: str, dir: str) -> bool {
+    if dir.len() == 0 { return true }
+    if path.len() < dir.len() { return false }
+    if !path.starts_with(dir) { return false }
+    if path.len() == dir.len() { return true }
+    path[dir.len()..dir.len() + 1] == "/"
+}
+
+/// The kind recorded for `path` in `entries`, or `.None` when the tree has no such path.
+pub fn kind_in(path: str, entries: [Entry]) -> Option<Kind> {
+    for i in 0..entries.len() {
+        if entries[i].path == path {
+            return .Some(entries[i].kind)
+        }
+    }
+    .None
+}
+
+/// The size recorded for `path` in `entries`, or `0`.
+pub fn size_in(path: str, entries: [Entry]) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].path == path {
+            return entries[i].size
+        }
+    }
+    0
+}
+
+/// The modification time recorded for `path` in `entries`, or `0`.
+pub fn mtime_in(path: str, entries: [Entry]) -> i64 {
+    for i in 0..entries.len() {
+        if entries[i].path == path {
+            return entries[i].mtime
+        }
+    }
+    0
+}
+
+/// `dir` holds a file named `marker` in `entries`.
+pub fn holds_marker(dir: str, marker: str, entries: [Entry]) -> bool {
+    let want: str = join(dir, marker)
+    for i in 0..entries.len() {
+        if entries[i].path == want && entries[i].kind is Kind.File {
+            return true
+        }
+    }
+    false
+}
+
+/// `path` names a directory in `entries`.
+pub fn is_dir(path: str, entries: [Entry]) -> bool {
+    match (kind_in(path, entries)) {
+        .Some(k) => k is Kind.Dir,
+        .None => false,
+    }
+}
+
+/// The nearest directory that is `path` or an ancestor of it and holds `marker`, or `.None`.
+pub fn marker_dir(path: str, marker: str, src: [Entry], dst: [Entry]) -> Option<str> {
+    let cur: str = path.clone()
+    let found: Option<str> = loop {
+        let here_dir: bool = is_dir(cur, src) || is_dir(cur, dst)
+        if here_dir && (holds_marker(cur, marker, src) || holds_marker(cur, marker, dst)) {
+            break .Some(cur.clone())
+        }
+        if cur.len() == 0 {
+            break Option<str>.None
+        }
+        cur = parent_of(cur)
+    }
+    found
+}
+
+/// Why an exclusion protects `path` from deletion, or `.None` when nothing protects it.
+///
+/// Protection is read from both snapshots: a marker that exists only at the destination protects
+/// the directory just as one that exists only in the source does, so removing the marker cannot
+/// make the directory deletable.
+pub fn protected(path: str, src: [Entry], dst: [Entry], rules: Rules) -> Option<str> {
+    for i in 0..rules.exclude.len() {
+        if within(path, rules.exclude[i]) {
+            return .Some("excluded by --exclude ${rules.exclude[i]}")
+        }
+    }
+    for m in 0..rules.exclude_if_present.len() {
+        let marker: str = rules.exclude_if_present[m]
+        match (marker_dir(path, marker, src, dst)) {
+            .Some(dir) => return .Some("inside ${dir}, which holds ${marker}"),
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// The first destination path under `path` that an exclusion protects, or `.None`.
+///
+/// Deleting a directory deletes everything under it, so a directory may only be deleted when no
+/// protected entry lives below it.
+pub fn protected_below(path: str, src: [Entry], dst: [Entry], rules: Rules) -> Option<str> {
+    for i in 0..dst.len() {
+        let child: str = dst[i].path
+        if child.len() > path.len() && within(child, path) {
+            match (protected(child, src, dst, rules)) {
+                .Some(_why) => return .Some(child.clone()),
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Every path that appears in either tree, parents before children.
+pub fn paths_of(src: [Entry], dst: [Entry]) -> Vec<str> {
+    let seen: Map<str, u8> = Map.new()
+    for i in 0..src.len() {
+        seen.insert(src[i].path.clone(), 1)
+    }
+    for i in 0..dst.len() {
+        seen.insert(dst[i].path.clone(), 1)
+    }
+    let out: Vec<str> = []
+    seen.for_each { path, _n => out.push(path.clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// The plan for one source tree against one destination tree.
+///
+/// The order is parents before children. A directory that will be deleted gets one `Delete` line
+/// and its contents get none: deleting it removes them, and a plan that also deleted them would
+/// be a plan that deletes the same bytes twice.
+pub fn plan(src: [Entry], dst: [Entry], rules: Rules) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let paths: Vec<str> = paths_of(src, dst)
+    let covered: str = ""
+    for p in paths {
+        if covered.len() > 0 && p.len() > covered.len() && within(p, covered) {
+            continue
+        }
+        let act: Action = decide(p, src, dst, rules)
+        if act.op is Op.Delete {
+            covered = p.clone()
+        }
+        out.push(act)
+    }
+    out
+}
+
+/// The single decision for one path.
+pub fn decide(path: str, src: [Entry], dst: [Entry], rules: Rules) -> Action {
+    match (protected(path, src, dst, rules)) {
+        .Some(why) => return Action { path: path.clone(), op: Op.Keep, reason: "excluded: ${why}" },
+        .None => (),
+    }
+    match (kind_in(path, src)) {
+        .Some(ks) => match (kind_in(path, dst)) {
+            .None => Action { path: path.clone(), op: Op.Copy, reason: "only in the source" },
+            .Some(kd) => decide_both(path, ks, kd, src, dst, rules),
+        },
+        .None => match (kind_in(path, dst)) {
+            .None => Action { path: path.clone(), op: Op.Skip, reason: "in neither tree" },
+            .Some(_kd) => match (protected_below(path, src, dst, rules)) {
+                .Some(child) => Action { path: path.clone(), op: Op.Keep, reason: "holds ${child}, which an exclusion protects" },
+                .None => Action { path: path.clone(), op: Op.Delete, reason: "only at the destination" },
+            },
+        },
+    }
+}
+
+/// The decision when both trees have `path`.
+pub fn decide_both(path: str, ks: Kind, kd: Kind, src: [Entry], dst: [Entry], rules: Rules) -> Action {
+    let _ = rules
+    if ks is Kind.Dir && kd is Kind.Dir {
+        return Action { path: path.clone(), op: Op.Skip, reason: "directory on both sides" }
+    }
+    if ks is Kind.File && kd is Kind.File {
+        if size_in(path, src) == size_in(path, dst) && mtime_in(path, src) == mtime_in(path, dst) {
+            return Action { path: path.clone(), op: Op.Skip, reason: "same size and modification time" }
+        }
+        return Action { path: path.clone(), op: Op.Copy, reason: "changed in the source" }
+    }
+    Action { path: path.clone(), op: Op.Keep, reason: "kind differs between the trees; not automated" }
+}
+
+/// `op` as it prints in a plan.
+pub fn op_name(op: Op) -> str {
+    match op {
+        Op.Copy => "copy",
+        Op.Skip => "skip",
+        Op.Delete => "delete",
+        Op.Keep => "keep",
+    }
+}
+
+/// The number of plan lines carrying `op`.
+pub fn count(out: [Action], op: Op) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if out[i].op == op { n += 1 }
+    }
+    n
+}

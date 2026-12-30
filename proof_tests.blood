@@ -1,0 +1,158 @@
+namespace hifz.proof
+
+impl verify.Model<W, Act> for HifzModel {
+    fn init(_m: Self, mut out: Vec<W>) {
+        for v in 0..rule_count() {
+            out.push(W { src: 0u64, dst: 0u64, rules: v, phase: 0u8, frozen: 0u64, plan: 0u64, done: 0u64, killed: 0u64 })
+        }
+    }
+
+    fn actions(_m: Self, s: W, mut out: Vec<Act>) {
+        if s.phase == 0u8 {
+            for i in 0..NPATH {
+                let open_src: bool = can_place(s.src, i)
+                let open_dst: bool = can_place(s.dst, i)
+                for k in 0..3u64 {
+                    if open_src { out.push(Act.Src { i: i.to_u8(), kind: k.to_u8() }) }
+                    if open_dst { out.push(Act.Dst { i: i.to_u8(), kind: k.to_u8() }) }
+                }
+            }
+            out.push(Act.Freeze)
+        } else {
+            for i in 0..NPATH {
+                if pending(s, i) {
+                    out.push(Act.Exec { i: i.to_u8() })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: W, a: Act) -> Option<W> {
+        match (a) {
+            Act.Src { i, kind } => {
+                if s.phase != 0u8 { return Option<W>.None }
+                let next: u64 = place(s.src, i.to_u64(), kind.to_u64())
+                if next == s.src { return Option<W>.None }
+                .Some(W { src: next, ..s })
+            },
+            Act.Dst { i, kind } => {
+                if s.phase != 0u8 { return Option<W>.None }
+                let next: u64 = place(s.dst, i.to_u64(), kind.to_u64())
+                if next == s.dst { return Option<W>.None }
+                .Some(W { dst: next, ..s })
+            },
+            Act.Freeze => {
+                if s.phase != 0u8 { return Option<W>.None }
+                .Some(W {
+                    phase: 1u8,
+                    frozen: spec_frozen(s.src, s.dst, s.rules),
+                    plan: engine_plan(m, s),
+                    ..s
+                })
+            },
+            Act.Exec { i } => {
+                if s.phase != 1u8 { return Option<W>.None }
+                let at: u64 = i.to_u64()
+                if !pending(s, at) { return Option<W>.None }
+                let op: u64 = plan_op(s.plan, at)
+                let bit: u64 = 1u64 << at
+                if op == 3u64 {
+                    .Some(W {
+                        dst: clear_below(s.dst, at),
+                        killed: s.killed | subtree_bits(at),
+                        done: s.done | bit,
+                        ..s
+                    })
+                } else if op == 1u64 {
+                    .Some(W { dst: place(s.dst, at, src_kind(s, at)), done: s.done | bit, ..s })
+                } else {
+                    .Some(W { done: s.done | bit, ..s })
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: W, mut broken: Vec<verify.FailureId>) {
+        if s.phase != 1u8 { return }
+        for i in 0..NPATH {
+            if plan_op(s.plan, i) != 3u64 { continue }
+            if s.frozen & (1u64 << i) != 0u64 {
+                broken.push(verify.FailureId.invariant(path_name(i).clone(), verify.FailureKind.Custom("delete_planned_for_protected")))
+            }
+            for j in 0..NPATH {
+                if is_child(j, i) && s.frozen & (1u64 << j) != 0u64 {
+                    broken.push(verify.FailureId.invariant(path_name(i).clone(), verify.FailureKind.Custom("delete_planned_for_protected_dir")))
+                }
+            }
+        }
+        if s.killed & s.frozen != 0u64 {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("protected_deleted")))
+        }
+    }
+}
+
+impl verify.Named<Act> for HifzModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match (a) {
+            Act.Src { i, kind } => "src ${path_name(i.to_u64())} = ${kind}",
+            Act.Dst { i, kind } => "dst ${path_name(i.to_u64())} = ${kind}",
+            Act.Freeze => "freeze",
+            Act.Exec { i } => "exec ${path_name(i.to_u64())}",
+        }
+    }
+}
+
+namespace hifz.proof_tests
+
+/// One step of a witness, named.
+fn show(m: hifz.proof.HifzModel, steps: [hifz.proof.Act]) -> str {
+    let out: str = ""
+    for k in 0..steps.len() {
+        if k > 0u64 { out.push("; ") }
+        out.push(hifz.proof.HifzModel.action_name(m, steps[k]))
+    }
+    out
+}
+
+/// The worlds the checker walks, and what it decided. The stats are printed so the README can
+/// quote them and so a change in the model shows up as a change in the numbers.
+test "no exclusion-protected path is ever deleted" {
+    let m: hifz.proof.HifzModel = hifz.proof.HifzModel { variant: 0u8 }
+    let found = verify.spec<hifz.proof.HifzModel, hifz.proof.W, hifz.proof.Act>(m).try_explore(.{ name: "hifz-exclusions" })
+    match (found.verdict.clone()) {
+        verify.Proof.Proved { stats } => match (stats) {
+            verify.ProofStats.Graph { states, edges, depth, .. } => dbg("proved: ${states} states, ${edges} edges, depth ${depth}"),
+            _ => dbg("proved: linear"),
+        },
+        verify.Proof.Bounded { states, edges, depth, .. } => dbg("bounded: ${states} states, ${edges} edges, depth ${depth}"),
+        verify.Proof.Unknown { detail, .. } => dbg("unknown: ${detail}"),
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            dbg("violated: ${verify.FailureId.text(id)}: ${detail}")
+            match (witness) {
+                verify.Witness.Trace { steps, .. } => dbg("witness: ${show(m, steps)}"),
+                _ => (),
+            }
+        },
+        verify.Proof.Sampled { accepted, .. } => dbg("sampled: ${accepted}"),
+    }
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+/// The proof is worth nothing if the checker cannot fail. This engine reads protection from the
+/// destination tree only, which is the shape of the bug the project exists for: the checker has to
+/// find it, and the witness has to be the shortest way there.
+test "the checker catches an engine that reads protection from the destination only" {
+    let m: hifz.proof.HifzModel = hifz.proof.HifzModel { variant: 1u8 }
+    let found = verify.spec<hifz.proof.HifzModel, hifz.proof.W, hifz.proof.Act>(m).try_explore(.{ name: "hifz-mutant" })
+    match (found.verdict.clone()) {
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            dbg("caught: ${verify.FailureId.text(id)}: ${detail}")
+            match (witness) {
+                verify.Witness.Trace { steps, .. } => dbg("shortest path (${steps.len()} steps): ${show(m, steps)}"),
+                _ => dbg("witness is not a plain trace"),
+            }
+        },
+        _ => dbg("the mutant survived"),
+    }
+    verify.breaks("dest_only_protection", found.verdict.clone(), .{}).assert_caught()
+}

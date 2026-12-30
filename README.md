@@ -1,21 +1,21 @@
 # hifz
 
-A sync planner whose exclusion rule is proved, not tested.
+A sync planner and executor whose exclusion rule is proved, not tested.
 
 hifz (حفظ, preservation) reads a source tree and a destination tree, applies the exclusion rules in
-force, and prints the plan: what would be copied, what skipped, what deleted, and what is left alone
-because an exclusion protects it. **It writes nothing.** This first slice is the decision core plus a
-read-only CLI around it.
+force, prints the plan, and can run that plan over a snapshot of the destination while recording
+every line it attempts. **It does not touch the disk.** The plan is a proposal; the executor applies
+it to an in-memory copy and leaves a record; nothing on your filesystem changes in this slice.
 
 The reason the project exists is one rule:
 
 > **No file or directory that an exclusion protects is ever deleted, whatever the destination looks
-> like.**
+> like, in whatever order the actions run, and wherever the run stops.**
 
 That is the class of bug that `--exclude-if-present` had in rclone (issue #4523, fixed by hand in
 #10628): a directory excluded from the transfer could still be deleted at the destination, taking
-the marker and everything beside it. Here the same rule is a model-checked property instead of a
-review comment.
+the marker and everything beside it. Here it is a model-checked property, for the decision and for
+the run, instead of a review comment.
 
 ## The rule, precisely
 
@@ -27,22 +27,29 @@ A path is protected when either:
 Protection is read from both snapshots on purpose. A marker that exists in the source but not yet at
 the destination still protects the destination directory. If protection were read from the
 destination alone, an engine could delete the marker first, or arrive before it, and then delete the
-directory. That is exactly the wrong engine the checker is pointed at below.
+directory.
 
 The plan may emit `delete` only for a path that is unprotected **and** has no protected entry below
 it, because deleting a directory deletes everything under it. A path the plan deletes gets one line;
 its contents get none.
 
+The executor's guard is one rule: **a delete is refused when the live destination disagrees with the
+plan**, meaning the path or anything under it is protected in the live tree at the moment of the
+delete. The guard reads the live tree, not the plan's snapshot, because that is the only version
+that survives something appearing between the plan and the action.
+
 ## What is proved
 
-`blood test` runs a model check, not a bag of examples.
+Two models, both walked exhaustively by `verify` (`blood test`), both with their invariants written
+in bit masks over fixed indices and never read back from the code under test.
 
-`proof.blood` states the world: four paths (`photos`, `photos/keep.txt`, `photos/.nobackup`,
-`notes.txt`) and three exclusion rule sets (a marker only, a marker plus an excluded top-level file,
-an excluded file nested inside an unprotected directory). The checker builds every well-formed source
-and destination tree over those paths, freezes the plan the core returns for that tree pair, and then
-applies the plan one line at a time in every order. Three invariants are checked in every reachable
-state:
+### 1. The decision core — 4 paths, 3 rule sets
+
+`proof.blood` states the world: `photos`, `photos/keep.txt`, `photos/.nobackup`, `notes.txt` and
+three rule sets (a marker only, a marker plus an excluded top-level file, an excluded file nested
+inside an unprotected directory). The checker builds every well-formed source and destination tree
+over those paths, freezes the plan the core returns, and applies it one line at a time in every
+order.
 
 | invariant | what it says |
 | --- | --- |
@@ -50,65 +57,103 @@ state:
 | `delete_planned_for_protected_dir` | the plan proposes deleting a directory that holds a protected entry |
 | `protected_deleted` | a protected destination entry is gone after the plan has been applied |
 
-The protection these invariants test against is written in the model, in bit masks over fixed
-indices, and is not read from the core, which works in paths and strings. The check is not the core
-agreeing with itself.
-
-Result with Blood 0.0.28 on Linux x86-64:
-
 ```
 proved: 39336 states, 119642 edges, depth 13
 ```
 
-Every state reachable from the model's initial states was visited and every invariant held in all of
-them. The walk is exhaustive, so the verdict is `Proved` and not `Bounded`.
+### 2. The executor — 3 paths, 3 rule sets
 
-### The checker is not vacuous
+`exec_model.blood` states the run: `photos`, `photos/keep.txt`, `photos/.nobackup` and three rule
+sets. From every tree pair the checker freezes a plan and then runs the executor over it:
 
-A proof from a checker that cannot fail is worth nothing. The same model carries a second engine that
-reads protection from the destination tree only, which is the rclone bug shape, and the test asserts
-the checker catches it. It reports:
+- it **records** a line and then **applies** it, in any order it likes;
+- a file may **appear** in the destination after the plan was made (another process writing a
+  marker, which is the case that separates a plan-time guard from a live one);
+- it may **stop** at any point, and a stopped run takes no further action.
+
+| invariant | what it says |
+| --- | --- |
+| `protected_deleted` | a delete removed a path that was protected and present at the moment it was deleted |
+| `deleted_beyond_plan` | the run removed something outside the subtrees the plan named |
+| `applied_without_record` | a line was applied that the record does not name |
 
 ```
-caught: hifz-mutant photos custom:delete_planned_for_protected_dir after 3 steps
-shortest path (3 steps): dst photos = 2; dst photos/keep.txt = 1; freeze
+proved: 22795 states, 40964 edges, depth 14
 ```
 
-The destination holds `photos/` and `photos/keep.txt`; the source holds `photos/.nobackup`. The
-destination-only engine does not see the marker, so it plans to delete `photos/keep.txt`, which the
-exclusion protects. Three steps is the shortest way to that state, and the checker found it by
-walking.
+Every state reachable from the initial states was visited and every invariant held in all of them.
+Both walks are exhaustive, so both verdicts are `Proved` and not `Bounded`.
 
-For the record: the first three runs of this proof found three bugs in my specification, not in the
-core (protection counted paths that existed in neither tree; then it counted a source-only path as a
-destination one; then it applied the marker rule to a rule set that carries no marker). Each came
-back as a counterexample in two or three steps. That is the checker doing
-its job on the specification before it ever agreed with the code.
+The executor model is smaller than the core model on purpose: it has to carry the journal, the
+applied set and the killed set, and three paths keep the walk exhaustive in a few seconds. The core
+model carries the wider world.
+
+### The checker is not vacuous: four gates
+
+A proof from a checker that cannot fail is worth nothing. Each gate is a test that asserts the
+checker catches a specific wrong implementation, with the invariant it is supposed to break, and the
+test fails if the mutation survives. If someone weakens a model, the gate goes red.
+
+| gate | wrong implementation | what the checker reports |
+| --- | --- | --- |
+| core | protection read from the destination only (the rclone shape) | `delete_planned_for_protected_dir` after 3 steps: `dst photos = 2; dst photos/keep.txt = 1; freeze` |
+| executor 1 | the delete guard computed once, at plan time | `protected_deleted` after 5 steps: `dst photos = 2; freeze; record photos; appear photos/.nobackup; apply photos` |
+| executor 2 | `skip` and `keep` lines applied as deletes | `deleted_beyond_plan` after 5 steps: `src photos = 1; dst photos = 1; freeze; record photos; apply photos` |
+| executor 3 | a line applied without recording it first | `applied_without_record` after 3 steps: `src photos = 1; freeze; apply photos` |
+
+Gate 1 is the one that matters most: it is the difference between a guard that reads the plan and a
+guard that reads the world. The witness is exactly the hazard — a marker appears inside a directory
+the plan had marked for deletion, and an executor that trusts its snapshot deletes the marker.
+
+For the record: the first three runs of the core proof found three bugs in my specification, not in
+the code. The first run of the executor proof found one more of the same kind (an invariant that
+counted a path as lost when it had been deleted legitimately and only later re-appeared) plus two
+wrong assertions in my own tests. Each real bug came back as a counterexample in a handful of steps.
+
+## The executor
+
+`exec.blood` is the run, and it is a pure function: source, the destination snapshot the plan was
+made from, the live destination, the rules, the plan, and a limit on how many lines may be applied.
+
+- **Plan, then apply.** The plan is computed from one snapshot; the executor is a separate pass.
+- **Record before acting.** Every line attempted becomes a `Step` with `done`, `skip` or `refuse`
+  and a note. A refused line says why. That record is what a stopped run leaves behind.
+- **The guard reads the live tree.** A delete is refused when the path, or anything under it, is
+  protected *now*.
+- **A stop is a result, not an exception.** `--limit N` applies at most N lines; the run comes back
+  with `stopped: true` and the record of what it did.
+- **It says when it deletes more than the plan saw.** If a delete takes entries that were not in the
+  snapshot the plan was made from, the note says how many.
+
+The CLI hands the executor the same trees it planned from, and reads the destination once more
+before applying, so the two differ only if something changed in between — which is the case the
+guard exists for.
 
 ## What is not proved
 
-- **Not arbitrary trees.** The proof covers four paths, one marker name, two levels of nesting and
-  three rule sets. A fifth path, a second marker name or a deeper tree is outside it.
+- **The disk.** The executor applies to an in-memory snapshot. There is no `fsync`, no partial-write
+  recovery, no rename dance, no crash between two syscalls. Nothing here says a real interrupted
+  write is safe, because nothing here writes.
+- **Not arbitrary trees.** The core model covers four paths, the executor model three, one marker
+  name, two levels of nesting and three rule sets each. A fifth path is outside both.
+- **The executor model allows any order; the executor applies in plan order.** So the proof covers
+  the implementation and then some, but it says nothing about an executor that reorders deletes
+  across directories on purpose.
+- **A kind change after the plan is not modelled.** If a path is a file at plan time and a directory
+  at apply time, the executor refuses the copy; the model does not have that case.
+- **An unprotected file that appears inside a directory the plan deletes is deleted with it.** That
+  is not an exclusion violation and the record says how many such entries went, but it is data loss
+  and it is not prevented.
 - **The property tests are evidence, not proof.** `properties_tests.blood` runs 1,600 random worlds
-  (eight seeds, 200 trials each) over trees of up to six paths with random kinds, sizes, times and
-  rules, and checks the same rule with a second, independently written reading of what an exclusion
-  protects. A guard test also asserts the trials actually contain protected destination entries
-  (about 100 per 50 worlds), so the trials are not vacuous. Random trials cannot prove anything.
-- **The executor is unproven, because there is none.** This slice never writes, renames or deletes
-  anything, so nothing is proved about a run that fails halfway, about ordering guarantees at the
-  destination, or about what happens when a delete is refused by the file system.
-- **Type changes are not automated.** When one tree has a file where the other has a directory, the
-  plan says `keep` and leaves the decision to a person.
-- **Symlinks are not followed** and are not in the snapshot at all.
-- **Modification times are compared exactly** (nanoseconds, from `stat`). There is no tolerance, no
-  content hashing and no handling of a filesystem that stores times at a coarser resolution.
+  over six-path trees with a second, independently written reading of the rule. A guard test asserts
+  the trials actually contain protected destination entries, so they are not vacuous.
 - Not covered at all: renames, permissions, ownership, extended attributes, hard links,
-  case-insensitive or normalising filesystems, sparse files, resource forks.
+  case-insensitive or normalising filesystems, sparse files, resource forks. Symlinks are not
+  followed. Modification times are compared exactly, in nanoseconds.
 - **Memory safety is a compiler claim, not a proof here.** Blood's ownership checker has known gaps,
   and the language catches some of what it misses with runtime traps (`use_after_free`,
-  `double_free`, `bounds_check`, `integer_overflow`) instead of at compile time. This core uses no
-  unsafe code, no FFI and no allocation beyond `Vec`, `Map` and `str`, so the surface is small, but
-  "the compiler proved this program memory-safe" is not a claim this repository makes.
+  `double_free`, `bounds_check`, `integer_overflow`) instead of at compile time. The core and the
+  executor use no unsafe code, no FFI and no allocation beyond `Vec`, `Map` and `str`.
 
 ## Run it
 
@@ -121,9 +166,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 Clang is needed to link a binary. Debian or Ubuntu 24.04 and newer: `sudo apt install clang lld`.
-Ubuntu 22.04 ships Clang 14 and 15 only, so install a newer release from
-<https://apt.llvm.org>, or set `BLOOD_CC` to a Clang 16+ binary. Without Clang, `blood run` and a
-native `blood test` refuse; `blood test --engine vm` still runs.
+Ubuntu 22.04 ships Clang 14 and 15 only, so install a newer release from <https://apt.llvm.org>, or
+set `BLOOD_CC` to a Clang 16+ binary. Without Clang, `blood run` and a native `blood test` refuse;
+`blood test --engine vm` still runs.
 
 The toolchain is pinned in `package.blood`:
 
@@ -137,15 +182,16 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # unit tests, the model check, the property tests
-blood test 'hifz.proof_tests'   # the model check alone
+blood test                      # 21 tests: unit, two model checks, four gates, property tests
+blood test 'hifz.proof_tests'   # the core model alone
+blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood build --release -o hifz
-./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]...
+./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]... [--simulate [--limit N]]
 ```
 
 `verify`, the model-checking library, is a test dependency fetched from the Blood repository at the
 pinned tag (it is in `package.lock`). The first `blood test` on a fresh machine needs network for
-that one package; the core and the CLI depend on nothing but `std`.
+that one package; the core, the executor and the CLI depend on nothing but `std`.
 
 ### What the CLI prints
 
@@ -168,6 +214,17 @@ copy 1, skip 1, delete 1, keep 5
 directory, so it is kept. Drop the `--exclude-if-present` flag and the same trees produce
 `delete photos/.nobackup`, `delete photos/c.jpg`.
 
+The same trees with `--simulate --limit 2` — the executor, cut short:
+
+```
+$ ./hifz /tmp/demo/src /tmp/demo/dst --exclude-if-present .nobackup --simulate --limit 2
+run /tmp/demo/src -> /tmp/demo/dst (snapshot; the disk is not touched)
+rules: --exclude-if-present .nobackup
+done   delete junk  (deleted)
+skip   skip   notes  (directory on both sides)
+recorded 2 of 8 lines: 1 done, 0 refused, 1 skipped; stopped early
+```
+
 Exit codes: 0 plan printed, 1 a tree could not be read, 2 bad arguments.
 
 ## Layout
@@ -175,11 +232,14 @@ Exit codes: 0 plan printed, 1 a tree could not be read, 2 bad arguments.
 | file | what it holds |
 | --- | --- |
 | `plan.blood` | the decision core: pure, no I/O, no clock, no environment |
+| `exec.blood` | the executor: apply a plan to a snapshot, record every line, refuse when the live tree disagrees |
+| `proof.blood` | the core model's world: paths, rule sets, tree encoding, the specification, the wrong engine |
+| `exec_model.blood` | the executor model's world: recording, applying, appearing, stopping |
+| `proof_tests.blood` | the core model check and its gate |
+| `exec_tests.blood` | the executor model check, its three gates, and the executor's own tests |
 | `plan_tests.blood` | examples, including the rclone case and the nested-exclusion case |
-| `proof.blood` | the model's world: paths, rule sets, tree encoding, the specification, the wrong engine |
-| `proof_tests.blood` | the model check and the mutation check |
 | `properties_tests.blood` | random tree pairs, a second reading of the rule, the vacuity guard |
-| `main.blood` | the CLI: read two trees, print the plan, write nothing |
+| `main.blood` | the CLI: read two trees, print the plan or the run, write nothing |
 
 ## Licence
 

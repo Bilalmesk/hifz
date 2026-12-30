@@ -1,0 +1,280 @@
+/// The executor model: the world the checker walks to prove the rule survives interruption.
+///
+/// Three paths, three rule sets. The checker builds a source and a destination tree, freezes a plan,
+/// then runs the executor over it: it may record and apply the plan's lines in any order, it may see
+/// a file appear in the destination after the plan was made, and it may stop at any point. The
+/// invariants are checked in every reachable state, stopped or not.
+///
+/// The protection the invariants use is written here, in bit masks over fixed indices, and is not
+/// read back from the core or from the executor. `hurt` records, for each path, whether a delete
+/// removed it while the specification protected it: that is what makes the difference between a
+/// guard evaluated at plan time and one evaluated at delete time.
+namespace hifz.exec_model
+
+/// The paths of the modelled world.
+const NPATH: u64 = 3
+
+/// The path at index `i`.
+priv fn path_name(i: u64) -> str {
+    match (i) {
+        0u64 => "photos",
+        1u64 => "photos/keep.txt",
+        _ => "photos/.nobackup",
+    }
+}
+
+/// The index of the parent of `i`, or `.None` at the top level.
+priv fn parent_index(i: u64) -> Option<u64> {
+    match (i) {
+        1u64 => .Some(0u64),
+        2u64 => .Some(0u64),
+        _ => Option<u64>.None,
+    }
+}
+
+/// `j` sits directly under `i`.
+priv fn is_child(j: u64, i: u64) -> bool {
+    match (parent_index(j)) {
+        .Some(p) => p == i,
+        .None => false,
+    }
+}
+
+/// The kind code at `i`: 0 absent, 1 file, 2 directory.
+priv fn kind_code(mask: u64, i: u64) -> u64 {
+    (mask >> (i * 2u64)) & 3u64
+}
+
+/// `mask` with the kind at `i` set to `k`.
+priv fn set_code(mask: u64, i: u64, k: u64) -> u64 {
+    let shift: u64 = i * 2u64
+    (mask & ~(3u64 << shift)) | (k << shift)
+}
+
+/// `mask` with `i` set to `k`, and the children of `i` cleared when `i` is no longer a directory.
+priv fn place(mask: u64, i: u64, k: u64) -> u64 {
+    let out: u64 = set_code(mask, i, k)
+    if k == 2u64 { return out }
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out = set_code(out, j, 0u64)
+        }
+    }
+    out
+}
+
+/// `mask` with `i` and everything under it removed.
+priv fn clear_below(mask: u64, i: u64) -> u64 {
+    let out: u64 = set_code(mask, i, 0u64)
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out = set_code(out, j, 0u64)
+        }
+    }
+    out
+}
+
+/// The bits of `i` and everything under it.
+priv fn subtree_bits(i: u64) -> u64 {
+    let out: u64 = 1u64 << i
+    for j in 0..NPATH {
+        if is_child(j, i) {
+            out |= 1u64 << j
+        }
+    }
+    out
+}
+
+/// `i` may be placed in `mask`: the top level is always open, a child only under a directory.
+priv fn can_place(mask: u64, i: u64) -> bool {
+    match (parent_index(i)) {
+        .Some(p) => kind_code(mask, p) == 2u64,
+        .None => true,
+    }
+}
+
+/// The rules of variant `v`.
+priv fn rules_of(v: u8) -> hifz.plan.Rules {
+    match (v) {
+        0u8 => hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] },
+        1u8 => hifz.plan.Rules { exclude_if_present: [], exclude: ["photos/keep.txt"] },
+        _ => hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: ["photos/keep.txt"] },
+    }
+}
+
+/// The number of rule variants the model starts from.
+priv fn rule_count() -> u8 {
+    3u8
+}
+
+/// The tree `mask` describes, as entries for the core and the executor.
+priv fn entries_of(mask: u64) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    for i in 0..NPATH {
+        let k: u64 = kind_code(mask, i)
+        if k == 0u64 { continue }
+        let kind: hifz.plan.Kind = if k == 2u64 { hifz.plan.Kind.Dir } else { hifz.plan.Kind.File }
+        out.push(hifz.plan.Entry { path: path_name(i).clone(), kind, size: 1u64, mtime: 1i64 })
+    }
+    out
+}
+
+/// The index of the path named `path`, or `.None`.
+priv fn index_of(path: str) -> Option<u64> {
+    for i in 0..NPATH {
+        if path_name(i) == path {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// The op code the plan carries for `i`: 0 none, 1 copy, 2 skip, 3 delete, 4 keep.
+priv fn plan_op(plan: u64, i: u64) -> u64 {
+    (plan >> (i * 3u64)) & 7u64
+}
+
+/// `plan` with the op code for `i` set to `op`.
+priv fn set_op(plan: u64, i: u64, op: u64) -> u64 {
+    let shift: u64 = i * 3u64
+    (plan & ~(7u64 << shift)) | (op << shift)
+}
+
+/// The code of one core op.
+priv fn op_code(op: hifz.plan.Op) -> u64 {
+    match (op) {
+        hifz.plan.Op.Copy => 1u64,
+        hifz.plan.Op.Skip => 2u64,
+        hifz.plan.Op.Delete => 3u64,
+        hifz.plan.Op.Keep => 4u64,
+    }
+}
+
+/// The core's plan for the world, encoded three bits per path.
+priv fn encode(actions: [hifz.plan.Action]) -> u64 {
+    let bits: u64 = 0u64
+    for a in 0..actions.len() {
+        match (index_of(actions[a].path)) {
+            .Some(i) => { bits = set_op(bits, i, op_code(actions[a].op)) },
+            .None => (),
+        }
+    }
+    bits
+}
+
+/// The plan the real core makes for the world in `s`.
+priv fn engine_plan(s: W) -> u64 {
+    encode(hifz.plan.plan(entries_of(s.src), entries_of(s.dst), rules_of(s.rules)))
+}
+
+/// The specification: is `i` protected from deletion in this world?
+priv fn spec_protected(i: u64, src: u64, dst: u64, rules: u8) -> bool {
+    if spec_excluded(i, rules) { return true }
+    let inside: bool = i == 0u64 || i == 1u64 || i == 2u64
+    inside && spec_has_markers(rules) && (has_marker(src) || has_marker(dst))
+}
+
+/// Rule variant `v` carries a marker name at all.
+priv fn spec_has_markers(v: u8) -> bool {
+    v == 0u8 || v == 2u8
+}
+
+/// The specification's reading of `--exclude` for rule variant `v`.
+priv fn spec_excluded(i: u64, rules: u8) -> bool {
+    (rules == 1u8 || rules == 2u8) && i == 1u64
+}
+
+/// Directory `photos` holds a marker file in `mask`.
+priv fn has_marker(mask: u64) -> bool {
+    kind_code(mask, 0u64) == 2u64 && kind_code(mask, 2u64) == 1u64
+}
+
+/// The bits of every path the destination holds and the specification protects.
+priv fn spec_frozen(src: u64, dst: u64, rules: u8) -> u64 {
+    let out: u64 = 0u64
+    for i in 0..NPATH {
+        if kind_code(dst, i) != 0u64 && spec_protected(i, src, dst, rules) {
+            out |= 1u64 << i
+        }
+    }
+    out
+}
+
+/// The bits a plan's delete lines would remove, if every delete were carried out.
+priv fn planned_kill(plan: u64) -> u64 {
+    let out: u64 = 0u64
+    for i in 0..NPATH {
+        if plan_op(plan, i) == 3u64 {
+            out |= subtree_bits(i)
+        }
+    }
+    out
+}
+
+/// The world the checker walks.
+@derive(Eq, Hash)
+pub struct W {
+    pub src: u64,
+    pub dst: u64,
+    pub rules: u8,
+    pub phase: u8,
+    pub frozen: u64,
+    pub plan: u64,
+    pub done: u64,
+    pub journal: u64,
+    pub killed: u64,
+    /// Paths that were protected and present at the moment a delete removed them. Zero is the
+    /// invariant; anything else is a path an exclusion protected going missing.
+    pub hurt: u64,
+    pub stopped: u8,
+}
+
+/// One step of the world.
+@derive(Eq, Hash, Copy)
+pub enum Act {
+    Src { i: u8, kind: u8 },
+    Dst { i: u8, kind: u8 },
+    Freeze,
+    Record { i: u8 },
+    Apply { i: u8 },
+    Appear { i: u8 },
+    Stop,
+}
+
+/// Which executor the model runs.
+///
+/// 0 is the executor in `hifz.exec`. 1 computes the delete guard once, at plan time, instead of at
+/// delete time. 2 applies `skip` and `keep` lines as deletes. 3 applies lines without recording
+/// them first.
+@derive(Copy)
+pub struct HifzExecModel {
+    pub variant: u8,
+}
+
+/// The plan has a line for `i` that has not been applied.
+priv fn pending(s: W, i: u64) -> bool {
+    plan_op(s.plan, i) != 0u64 && (s.done & (1u64 << i)) == 0u64
+}
+
+/// The path or anything under it is protected in the live tree.
+priv fn guard_live(s: W, i: u64) -> bool {
+    if spec_protected(i, s.src, s.dst, s.rules) { return true }
+    for j in 0..NPATH {
+        if is_child(j, i) && spec_protected(j, s.src, s.dst, s.rules) {
+            return true
+        }
+    }
+    false
+}
+
+/// The path or anything under it was protected when the plan was made.
+priv fn guard_frozen(s: W, i: u64) -> bool {
+    if s.frozen & (1u64 << i) != 0u64 { return true }
+    for j in 0..NPATH {
+        if is_child(j, i) && s.frozen & (1u64 << j) != 0u64 {
+            return true
+        }
+    }
+    false
+}
+

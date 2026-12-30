@@ -1,0 +1,297 @@
+namespace hifz.exec_model
+
+impl verify.Model<W, Act> for HifzExecModel {
+    fn init(_m: Self, mut out: Vec<W>) {
+        for v in 0..rule_count() {
+            out.push(W {
+                src: 0u64, dst: 0u64, rules: v, phase: 0u8, frozen: 0u64, plan: 0u64,
+                done: 0u64, journal: 0u64, killed: 0u64, hurt: 0u64, stopped: 0u8,
+            })
+        }
+    }
+
+    fn actions(_m: Self, s: W, mut out: Vec<Act>) {
+        if s.phase == 0u8 {
+            for i in 0..NPATH {
+                let open_src: bool = can_place(s.src, i)
+                let open_dst: bool = can_place(s.dst, i)
+                for k in 0..3u64 {
+                    if open_src { out.push(Act.Src { i: i.to_u8(), kind: k.to_u8() }) }
+                    if open_dst { out.push(Act.Dst { i: i.to_u8(), kind: k.to_u8() }) }
+                }
+            }
+            out.push(Act.Freeze)
+            return
+        }
+        if s.stopped != 0u8 { return }
+        for i in 0..NPATH {
+            if pending(s, i) {
+                out.push(Act.Apply { i: i.to_u8() })
+                if s.journal & (1u64 << i) == 0u64 {
+                    out.push(Act.Record { i: i.to_u8() })
+                }
+            }
+        }
+        // A file can appear in the destination after the plan was made. Only files: a directory
+        // cannot appear inside a directory that a delete has already removed.
+        for i in 1..NPATH {
+            if kind_code(s.dst, i) == 0u64 && can_place(s.dst, i) {
+                out.push(Act.Appear { i: i.to_u8() })
+            }
+        }
+        out.push(Act.Stop)
+    }
+
+    fn step(m: Self, s: W, a: Act) -> Option<W> {
+        match (a) {
+            Act.Src { i, kind } => {
+                if s.phase != 0u8 { return Option<W>.None }
+                let next: u64 = place(s.src, i.to_u64(), kind.to_u64())
+                if next == s.src { return Option<W>.None }
+                .Some(W { src: next, ..s })
+            },
+            Act.Dst { i, kind } => {
+                if s.phase != 0u8 { return Option<W>.None }
+                let next: u64 = place(s.dst, i.to_u64(), kind.to_u64())
+                if next == s.dst { return Option<W>.None }
+                .Some(W { dst: next, ..s })
+            },
+            Act.Freeze => {
+                if s.phase != 0u8 { return Option<W>.None }
+                let frozen: u64 = spec_frozen(s.src, s.dst, s.rules)
+                .Some(W { phase: 1u8, frozen, plan: engine_plan(s), ..s })
+            },
+            Act.Record { i } => {
+                let at: u64 = i.to_u64()
+                if s.phase != 1u8 || s.stopped != 0u8 || !pending(s, at) { return Option<W>.None }
+                if s.journal & (1u64 << at) != 0u64 { return Option<W>.None }
+                .Some(W { journal: s.journal | (1u64 << at), ..s })
+            },
+            Act.Apply { i } => {
+                let at: u64 = i.to_u64()
+                if s.phase != 1u8 || s.stopped != 0u8 || !pending(s, at) { return Option<W>.None }
+                if m.variant != 3u8 && s.journal & (1u64 << at) == 0u64 { return Option<W>.None }
+                let op: u64 = plan_op(s.plan, at)
+                let bit: u64 = 1u64 << at
+                if op == 3u64 {
+                    let refuse: bool = if m.variant == 1u8 { guard_frozen(s, at) } else { guard_live(s, at) }
+                    if refuse {
+                        .Some(W { done: s.done | bit, ..s })
+                    } else {
+                        let at_risk: u64 = spec_frozen(s.src, s.dst, s.rules) & subtree_bits(at)
+                        .Some(W {
+                            dst: clear_below(s.dst, at),
+                            killed: s.killed | subtree_bits(at),
+                            hurt: s.hurt | at_risk,
+                            done: s.done | bit,
+                            ..s
+                        })
+                    }
+                } else if m.variant == 2u8 && (op == 2u64 || op == 4u64) {
+                    let at_risk: u64 = spec_frozen(s.src, s.dst, s.rules) & subtree_bits(at)
+                    .Some(W {
+                        dst: clear_below(s.dst, at),
+                        killed: s.killed | subtree_bits(at),
+                        hurt: s.hurt | at_risk,
+                        done: s.done | bit,
+                        ..s
+                    })
+                } else if op == 1u64 {
+                    .Some(W { dst: place(s.dst, at, kind_code(s.src, at)), done: s.done | bit, ..s })
+                } else {
+                    .Some(W { done: s.done | bit, ..s })
+                }
+            },
+            Act.Appear { i } => {
+                let at: u64 = i.to_u64()
+                if s.phase != 1u8 || s.stopped != 0u8 { return Option<W>.None }
+                if kind_code(s.dst, at) != 0u64 || !can_place(s.dst, at) { return Option<W>.None }
+                .Some(W { dst: place(s.dst, at, 1u64), ..s })
+            },
+            Act.Stop => {
+                if s.phase != 1u8 || s.stopped != 0u8 { return Option<W>.None }
+                .Some(W { stopped: 1u8, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: W, mut broken: Vec<verify.FailureId>) {
+        if s.phase != 1u8 { return }
+        let planned: u64 = planned_kill(s.plan)
+        for i in 0..NPATH {
+            if plan_op(s.plan, i) != 3u64 { continue }
+            if s.frozen & (1u64 << i) != 0u64 {
+                broken.push(verify.FailureId.invariant(path_name(i).clone(), verify.FailureKind.Custom("delete_planned_for_protected")))
+            }
+            for j in 0..NPATH {
+                if is_child(j, i) && s.frozen & (1u64 << j) != 0u64 {
+                    broken.push(verify.FailureId.invariant(path_name(i).clone(), verify.FailureKind.Custom("delete_planned_for_protected_dir")))
+                }
+            }
+        }
+        if s.hurt != 0u64 {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("protected_deleted")))
+        }
+        if s.killed & ~planned != 0u64 {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("deleted_beyond_plan")))
+        }
+        if s.done & ~s.journal != 0u64 {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("applied_without_record")))
+        }
+    }
+}
+
+impl verify.Named<Act> for HifzExecModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match (a) {
+            Act.Src { i, kind } => "src ${path_name(i.to_u64())} = ${kind}",
+            Act.Dst { i, kind } => "dst ${path_name(i.to_u64())} = ${kind}",
+            Act.Freeze => "freeze",
+            Act.Record { i } => "record ${path_name(i.to_u64())}",
+            Act.Apply { i } => "apply ${path_name(i.to_u64())}",
+            Act.Appear { i } => "appear ${path_name(i.to_u64())}",
+            Act.Stop => "stop",
+        }
+    }
+}
+
+
+namespace hifz.exec_tests
+
+fn proof(variant: u8, name: str) -> verify.Proof<hifz.exec_model.Act> {
+    verify.spec<hifz.exec_model.HifzExecModel, hifz.exec_model.W, hifz.exec_model.Act>(
+        hifz.exec_model.HifzExecModel { variant },
+    ).try_explore(.{ name: name.clone() }).verdict
+}
+
+fn show(m: hifz.exec_model.HifzExecModel, steps: [hifz.exec_model.Act]) -> str {
+    let out: str = ""
+    for k in 0..steps.len() {
+        if k > 0u64 { out.push("; ") }
+        out.push(hifz.exec_model.HifzExecModel.action_name(m, steps[k]))
+    }
+    out
+}
+
+fn report(variant: u8, name: str) -> verify.Proof<hifz.exec_model.Act> {
+    let m: hifz.exec_model.HifzExecModel = hifz.exec_model.HifzExecModel { variant }
+    let p: verify.Proof<hifz.exec_model.Act> = proof(variant, name)
+    match (p.clone()) {
+        verify.Proof.Proved { stats } => match (stats) {
+            verify.ProofStats.Graph { states, edges, depth, .. } => dbg("proved: ${states} states, ${edges} edges, depth ${depth}"),
+            _ => dbg("proved: linear"),
+        },
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            dbg("violated: ${verify.FailureId.text(id)}: ${detail}")
+            match (witness) {
+                verify.Witness.Trace { steps, .. } => dbg("shortest path (${steps.len()} steps): ${show(m, steps)}"),
+                _ => (),
+            }
+        },
+        verify.Proof.Bounded { states, edges, .. } => dbg("bounded at ${states} states, ${edges} edges"),
+        verify.Proof.Unknown { detail, .. } => dbg("unknown: ${detail}"),
+        verify.Proof.Sampled { accepted, .. } => dbg("sampled: ${accepted}"),
+    }
+    p
+}
+
+/// The executor as specified: any order, any stop point, anything appearing after the plan.
+test "the rule survives interruption, order and change" {
+    let p: verify.Proof<hifz.exec_model.Act> = report(0u8, "hifz-exec")
+    assert p is verify.Proof.Proved { .. }
+}
+
+/// Gate: an executor that evaluates the delete guard once, at plan time, must be caught. This is
+/// the difference between a guard that reads the live tree and one that reads the plan's snapshot.
+test "gate: a plan-time delete guard is caught" {
+    let p: verify.Proof<hifz.exec_model.Act> = report(1u8, "hifz-exec-gate-plan-time")
+    verify.breaks("plan_time_guard", p.clone(), kind: Option.Some(verify.FailureKind.Custom("protected_deleted"))).assert_caught()
+}
+
+/// Gate: an executor that applies `skip` and `keep` lines as deletes must be caught, both for
+/// deleting something protected and for deleting outside what the plan named.
+test "gate: keep and skip applied as deletes are caught" {
+    let p: verify.Proof<hifz.exec_model.Act> = report(2u8, "hifz-exec-gate-keep")
+    verify.breaks("keep_as_delete", p.clone(), kind: Option.Some(verify.FailureKind.Custom("deleted_beyond_plan"))).assert_caught()
+}
+
+/// Gate: an executor that applies a line without recording it first must be caught, including
+/// when it is stopped: the record is what a stopped run leaves behind.
+test "gate: applying without recording is caught" {
+    let p: verify.Proof<hifz.exec_model.Act> = report(3u8, "hifz-exec-gate-record")
+    verify.breaks("unrecorded_apply", p.clone(), kind: Option.Some(verify.FailureKind.Custom("applied_without_record"))).assert_caught()
+}
+
+fn d(path: str) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 }
+}
+
+fn f(path: str, size: u64, mtime: i64) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.File, size, mtime }
+}
+
+fn markers() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] }
+}
+
+fn present(path: str, entries: [hifz.plan.Entry]) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].path == path { return true }
+    }
+    false
+}
+
+/// The executor itself, against a live tree that moved on after the plan was made.
+test "a marker that appears after the plan stops the delete" {
+    let src: Vec<hifz.plan.Entry> = [d("photos")]
+    let snap: Vec<hifz.plan.Entry> = [d("photos"), f("photos/old.txt", 1u64, 1i64)]
+    let live: Vec<hifz.plan.Entry> = [d("photos"), f("photos/old.txt", 1u64, 1i64), f("photos/.nobackup", 0u64, 9i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, snap, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let run: hifz.exec.Run = hifz.exec.apply(src, snap, live, rules, plan, 100u64)
+    assert hifz.exec.count(run, hifz.exec.Outcome.Refused) == 1u64
+    assert present("photos/.nobackup", run.dst)
+    assert present("photos/old.txt", run.dst)
+}
+
+/// A run cut short records exactly what it did and leaves the rest alone.
+test "a stopped run leaves a record of what it did and nothing more" {
+    let src: Vec<hifz.plan.Entry> = []
+    let snap: Vec<hifz.plan.Entry> = [f("a.txt", 1u64, 1i64), f("b.txt", 1u64, 1i64), f("c.txt", 1u64, 1i64)]
+    let live: Vec<hifz.plan.Entry> = [f("a.txt", 1u64, 1i64), f("b.txt", 1u64, 1i64), f("c.txt", 1u64, 1i64)]
+    let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, snap, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 3u64
+    let run: hifz.exec.Run = hifz.exec.apply(src, snap, live, rules, plan, 1u64)
+    assert run.stopped
+    assert run.steps.len() == 1u64
+    assert run.steps[0].outcome == hifz.exec.Outcome.Done
+    assert run.dst.len() == 2u64
+}
+
+/// A `keep` line is never an action: the executor does not touch an excluded path.
+test "keep lines are not actions" {
+    let src: Vec<hifz.plan.Entry> = []
+    let snap: Vec<hifz.plan.Entry> = [d("photos"), f("photos/keep.txt", 1u64, 1i64), f("photos/.nobackup", 0u64, 1i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, snap, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Keep) == 3u64
+    let run: hifz.exec.Run = hifz.exec.apply(src, snap, snap, rules, plan, 100u64)
+    assert hifz.exec.count(run, hifz.exec.Outcome.Done) == 0u64
+    assert run.dst.len() == 3u64
+    assert !run.stopped
+}
+
+/// The rclone case, plan and execute: the excluded directory is kept and the file that exists only
+/// at the destination survives.
+test "the rclone case, plan then execute" {
+    let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64)]
+    let snap: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4u64, 9i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, snap, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 0u64
+    let run: hifz.exec.Run = hifz.exec.apply(src, snap, snap, rules, plan, 100u64)
+    assert present("photos/c.jpg", run.dst)
+    assert hifz.exec.count(run, hifz.exec.Outcome.Done) == 0u64
+}

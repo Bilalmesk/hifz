@@ -1,0 +1,185 @@
+/// The executor: apply a plan to a destination snapshot, line by line, and record every line.
+///
+/// This is the half the first slice did not have. It applies to an in-memory snapshot, not to a
+/// disk, and it stops when told to: `limit` is how many lines it may apply, so a run cut short is a
+/// first-class result rather than an exception. What it did is in `Run.steps`, in order, including
+/// the lines it refused and why.
+///
+/// The guard is one rule: a delete is refused when the live destination disagrees with the plan.
+/// "Disagrees" means the path, or anything under it, is protected by an exclusion in the live tree.
+/// The guard is evaluated at delete time against the live tree, not at plan time, because that is
+/// the only version that survives something appearing between the plan and the action.
+namespace hifz.exec
+
+/// What became of one plan line.
+@derive(Eq, Copy)
+pub enum Outcome { Done, Skipped, Refused }
+
+/// One line of the record.
+pub struct Step {
+    pub path: str,
+    pub op: hifz.plan.Op,
+    pub outcome: Outcome,
+    pub note: str,
+}
+
+/// What a run did, and what the destination looks like afterwards.
+pub struct Run {
+    pub steps: Vec<Step>,
+    pub stopped: bool,
+    pub dst: Vec<hifz.plan.Entry>,
+}
+
+/// `entries` without `path` and without everything under it.
+fn without(path: str, entries: [hifz.plan.Entry]) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    for i in 0..entries.len() {
+        if !hifz.plan.within(entries[i].path, path) {
+            out.push(entries[i].clone())
+        }
+    }
+    out
+}
+
+/// `entries` with `e` in place of any entry at its path, or appended.
+fn upsert(entries: [hifz.plan.Entry], e: hifz.plan.Entry) -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    let placed: bool = false
+    for i in 0..entries.len() {
+        if entries[i].path == e.path {
+            out.push(e.clone())
+            placed = true
+        } else {
+            out.push(entries[i].clone())
+        }
+    }
+    if !placed { out.push(e.clone()) }
+    out
+}
+
+/// How many live entries under `dir` the snapshot the plan was made from did not have.
+fn appeared(dir: str, snap: [hifz.plan.Entry], live: [hifz.plan.Entry]) -> u64 {
+    let n: u64 = 0
+    for i in 0..live.len() {
+        if live[i].path != dir && hifz.plan.within(live[i].path, dir) {
+            match (hifz.plan.kind_in(live[i].path, snap)) {
+                .Some(_k) => (),
+                .None => n += 1,
+            }
+        }
+    }
+    n
+}
+
+/// How many live entries under `dir` a delete would remove.
+fn under(dir: str, live: [hifz.plan.Entry]) -> u64 {
+    let n: u64 = 0
+    for i in 0..live.len() {
+        if live[i].path != dir && hifz.plan.within(live[i].path, dir) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The entry the source has at `path`.
+fn entry_of(path: str, src: [hifz.plan.Entry]) -> hifz.plan.Entry {
+    let kind: hifz.plan.Kind = match (hifz.plan.kind_in(path, src)) {
+        .Some(k) => k,
+        .None => hifz.plan.Kind.File,
+    }
+    hifz.plan.Entry {
+        path: path.clone(),
+        kind,
+        size: hifz.plan.size_in(path, src),
+        mtime: hifz.plan.mtime_in(path, src),
+    }
+}
+
+/// Apply up to `limit` lines of `plan` to `live`, in plan order, recording every line attempted.
+///
+/// `snap` is the destination the plan was made from; it is only used to say in the record when a
+/// delete took something that was not there when the plan was made.
+pub fn apply(
+    src: [hifz.plan.Entry],
+    snap: [hifz.plan.Entry],
+    live: [hifz.plan.Entry],
+    rules: hifz.plan.Rules,
+    plan: [hifz.plan.Action],
+    limit: u64,
+) -> Run {
+    let steps: Vec<Step> = []
+    let cur: Vec<hifz.plan.Entry> = []
+    for i in 0..live.len() {
+        cur.push(live[i].clone())
+    }
+    let stopped: bool = for i in 0..plan.len() {
+        if steps.len() >= limit {
+            break true
+        }
+        let path: str = plan[i].path
+        let op: hifz.plan.Op = plan[i].op
+        let reason: str = plan[i].reason
+        match (op) {
+            hifz.plan.Op.Copy => {
+                let ks: hifz.plan.Kind = entry_of(path, src).kind
+                match (hifz.plan.kind_in(path, cur)) {
+                    .Some(kd) => {
+                        if kd != ks {
+                            steps.push(Step { path: path.clone(), op, outcome: Outcome.Refused, note: "the destination has the other kind here" })
+                        } else {
+                            cur = upsert(cur, entry_of(path, src))
+                            steps.push(Step { path: path.clone(), op, outcome: Outcome.Done, note: "copied" })
+                        }
+                    },
+                    .None => {
+                        cur = upsert(cur, entry_of(path, src))
+                        steps.push(Step { path: path.clone(), op, outcome: Outcome.Done, note: "copied" })
+                    },
+                }
+            },
+            hifz.plan.Op.Delete => match (hifz.plan.kind_in(path, cur)) {
+                .None => steps.push(Step { path: path.clone(), op, outcome: Outcome.Skipped, note: "already gone" }),
+                .Some(_k) => match (hifz.plan.protected(path, src, cur, rules)) {
+                    .Some(why) => steps.push(Step { path: path.clone(), op, outcome: Outcome.Refused, note: "protected in the live tree: ${why}" }),
+                    .None => match (hifz.plan.protected_below(path, src, cur, rules)) {
+                        .Some(child) => steps.push(Step { path: path.clone(), op, outcome: Outcome.Refused, note: "holds ${child}, which the live tree protects" }),
+                        .None => {
+                            let extra: u64 = appeared(path, snap, cur)
+                            let gone: u64 = under(path, cur)
+                            cur = without(path, cur)
+                            let note: str = if extra > 0u64 {
+                                "deleted, with ${gone} entries under it, ${extra} of which were not in the plan's snapshot"
+                            } else {
+                                "deleted"
+                            }
+                            steps.push(Step { path: path.clone(), op, outcome: Outcome.Done, note })
+                        },
+                    },
+                },
+            },
+            _ => steps.push(Step { path: path.clone(), op, outcome: Outcome.Skipped, note: reason.clone() }),
+        }
+    } else {
+        false
+    }
+    Run { steps, stopped, dst: cur }
+}
+
+/// How many lines of `run` ended with `outcome`.
+pub fn count(run: Run, outcome: Outcome) -> u64 {
+    let n: u64 = 0
+    for i in 0..run.steps.len() {
+        if run.steps[i].outcome == outcome { n += 1 }
+    }
+    n
+}
+
+/// `outcome` as it prints.
+pub fn outcome_name(o: Outcome) -> str {
+    match o {
+        Outcome.Done => "done",
+        Outcome.Skipped => "skip",
+        Outcome.Refused => "refuse",
+    }
+}

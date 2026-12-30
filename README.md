@@ -80,8 +80,9 @@ exclusion protects. Three steps is the shortest way to that state, and the check
 walking.
 
 For the record: the first three runs of this proof found three bugs in my specification, not in the
-core (protection counted paths that existed in neither tree; it ignored that one rule set carries no
-marker at all). Each came back as a counterexample in three or four steps. That is the checker doing
+core (protection counted paths that existed in neither tree; then it counted a source-only path as a
+destination one; then it applied the marker rule to a rule set that carries no marker). Each came
+back as a counterexample in two or three steps. That is the checker doing
 its job on the specification before it ever agreed with the code.
 
 ## What is not proved
@@ -141,6 +142,10 @@ blood test 'hifz.proof_tests'   # the model check alone
 blood build --release -o hifz
 ./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]...
 ```
+
+`verify`, the model-checking library, is a test dependency fetched from the Blood repository at the
+pinned tag (it is in `package.lock`). The first `blood test` on a fresh machine needs network for
+that one package; the core and the CLI depend on nothing but `std`.
 
 ### What the CLI prints
 

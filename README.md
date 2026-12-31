@@ -209,7 +209,7 @@ marker protects it. Without `--apply` the same command prints the same plan and 
 Nothing here has touched a directory anyone cares about. Every measurement above is a scratch tree
 the tests built and destroyed. When this is pointed at real files, the first run should be:
 
-1. **A copy of one folder he can throw away**, not the folder itself and not its only copy.
+1. **A copy of one folder you can throw away**, not the folder itself and not its only copy.
 2. **The plan first, with no `--apply`.** It prints what would be copied, deleted and kept, and
    changes nothing. Read it.
 3. **`--apply` only after that**, on the copy, and the source left alone.

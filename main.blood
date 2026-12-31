@@ -118,6 +118,15 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
             return 1u8
         },
     }
+    // A journal is a plan for one source and one destination under one set of rules. Resuming it
+    // against other trees would take its actions somewhere the plan never looked.
+    match (hifz.journal.mismatch(j, src, dst, rules)) {
+        .Some(why) => {
+            std.sys.Stdio.eprintln("hifz: ${why}")
+            return 2u8
+        },
+        .None => (),
+    }
     let acts: Vec<hifz.plan.Action> = hifz.journal.plan_of(j)
     let prior: Vec<hifz.exec.Step> = hifz.journal.prior_of(j)
     let src_entries: Vec<hifz.plan.Entry> = []
@@ -288,7 +297,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         let wrote: bool = true
         try {
-            write_atomic(journal_path, hifz.journal.write_plan(acts))?
+            write_atomic(journal_path, hifz.journal.write_plan(acts, src, dst, rules))?
         } catch {
             std.sys.IoError { .. } => wrote = false,
         }
@@ -299,7 +308,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
     let out: str = ""
     if apply_mode {
-        let done: hifz.disk.Done = match (disk_run(src, dst, rules, journal_path, hifz.journal.of_plan(acts), limit)) {
+        let done: hifz.disk.Done = match (disk_run(src, dst, rules, journal_path, hifz.journal.of_plan(acts, src, dst, rules), limit)) {
             .Some(d) => d,
             .None => {
                 std.sys.Stdio.eprintln("hifz: the run could not be done on disk")

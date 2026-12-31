@@ -22,6 +22,16 @@ fn markers() -> hifz.plan.Rules {
     hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] }
 }
 
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    let yes: bool = true
+    try {
+        let _st = std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => yes = false,
+    }
+    yes
+}
+
 fn has(entries: [hifz.plan.Entry], path: str) -> bool {
     for i in 0..entries.len() {
         if entries[i].path == path { return true }
@@ -41,7 +51,7 @@ test "a journal reads back as the plan it was written from" {
     let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64)]
     let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4u64, 9i64), f("junk.bin", 2u64, 2i64)]
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, markers())
-    let text: str = hifz.journal.write_plan(plan)
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", markers())
     let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(why) => {
@@ -61,7 +71,7 @@ test "a journal reads back as the plan it was written from" {
 
 test "outcomes are recorded and read back in order" {
     let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" }]
-    let text: str = hifz.journal.write_plan(plan)
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules())
     let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {
@@ -100,11 +110,20 @@ test "a file this program did not write is refused" {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "the header is not the first line",
     }
-    match (hifz.journal.parse("hifz-journal 2\n")) {
+    match (hifz.journal.parse("hifz-journal 3\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "unknown journal version",
     }
-    match (hifz.journal.parse("hifz-journal 1\nout 0 done\n")) {
+    // An older journal cannot say which trees it was planned for, so it cannot be resumed.
+    match (hifz.journal.parse("hifz-journal 1\nsrc /a\ndst /b\nline 0 delete junk\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "unknown journal version",
+    }
+    match (hifz.journal.parse("hifz-journal 2\nsrc /a\nline 0 delete junk\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "the journal does not say which trees it was planned for",
+    }
+    match (hifz.journal.parse("hifz-journal 2\nsrc /a\ndst /b\nout 0 done\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "an outcome names a line the journal does not have",
     }
@@ -164,4 +183,77 @@ test "a resume re-checks the live tree" {
     let rest: hifz.exec.Run = hifz.exec.resume(src, snap, moved, rules, plan, first.steps, 100u64)
     assert hifz.exec.count(rest, hifz.exec.Outcome.Refused) == 1u64
     assert has(rest.dst, "photos/.nobackup")
+}
+
+/// A journal names the trees and the rules it was planned for, and a resume against other trees or
+/// other rules is refused rather than applied. This is a check on a header, not on the ordering of
+/// effects, so it is tested rather than modelled.
+test "a journal names its trees and rules, and a mismatch is refused" {
+    let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64)]
+    let dst: Vec<hifz.plan.Entry> = [f("junk.bin", 2u64, 2i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, rules)
+    let text: str = hifz.journal.write_plan(plan, "/home/me/photos", "/mnt/backup", rules)
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg("refused: ${why}")
+            assert false
+            return
+        },
+    }
+    assert j.src == "/home/me/photos"
+    assert j.dst == "/mnt/backup"
+    assert hifz.journal.same_rules(j.rules, rules)
+    // The same trees and rules: nothing to refuse.
+    assert hifz.journal.mismatch(j, "/home/me/photos", "/mnt/backup", rules) is .None
+    // Another destination is refused, and the message says which trees the journal was for.
+    match (hifz.journal.mismatch(j, "/home/me/photos", "/mnt/other", rules)) {
+        .Some(why) => assert std.text.contains(why, "/mnt/backup"),
+        .None => assert false,
+    }
+    // Another source is refused.
+    assert hifz.journal.mismatch(j, "/home/me/other", "/mnt/backup", rules) is .Some
+    // The same trees under different rules are refused: the plan was made under these rules only.
+    let other: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+    assert hifz.journal.mismatch(j, "/home/me/photos", "/mnt/backup", other) is .Some
+}
+
+/// A resume against the wrong trees takes no action on them. Nothing in the destination is touched.
+test "a resume against another destination is refused and touches nothing"{ provide { std.sys.SystemFs } {
+    let root: str = "/tmp/hifz-disk-mismatch"
+    let had: bool = true
+    try {
+        std.sys.Fs.remove_tree(root)?
+    } catch {
+        std.sys.IoError { .. } => had = false,
+    }
+    let _ = had
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.Fs.make_dir_all("${root}/dst")?
+    std.sys.Fs.make_dir_all("${root}/other")?
+    std.sys.Fs.write("${root}/dst/junk.bin", hifz.journal.bytes_of("x"))?
+    std.sys.Fs.write("${root}/other/keep.txt", hifz.journal.bytes_of("mine"))?
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    let rules: hifz.plan.Rules = no_rules()
+    let src_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src)?
+    let dst_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst)?
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let journal_path: str = "${root}/journal.txt"
+    std.sys.Fs.write(journal_path, hifz.journal.bytes_of(hifz.journal.write_plan(plan, src, dst, rules)))?
+    let j: hifz.journal.Journal = match (hifz.journal.parse(std.sys.Fs.read_text(journal_path)?)) {
+        Result.Ok(v) => v,
+        Result.Err(_why) => {
+            assert false
+            return
+        },
+    }
+    // The journal was planned for src -> dst; this resume names src -> other.
+    assert hifz.journal.mismatch(j, src, "${root}/other", rules) is .Some
+    assert there("${root}/other/keep.txt")
+    assert there("${root}/dst/junk.bin")
+    std.sys.Fs.remove_tree(root)?
+    }
 }

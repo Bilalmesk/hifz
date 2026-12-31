@@ -57,8 +57,8 @@ fn run(root: str, rules: hifz.plan.Rules, limit: u64) -> hifz.disk.Done needs { 
     let src: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src_root)?
     let dst: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst_root)?
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, rules)
-    put(journal_path, hifz.journal.write_plan(plan))?
-    let j: hifz.journal.Journal = hifz.journal.of_plan(plan)
+    put(journal_path, hifz.journal.write_plan(plan, src_root, dst_root, rules))?
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan, src_root, dst_root, rules)
     hifz.disk.apply(src_root, dst_root, rules, journal_path, j, limit)?
 }
 
@@ -106,10 +106,10 @@ test "a marker that appears after the plan stops the delete on disk"{ provide { 
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
     assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
     let journal_path: str = "${root}/journal.txt"
-    put(journal_path, hifz.journal.write_plan(plan))?
+    put(journal_path, hifz.journal.write_plan(plan, src, dst, rules))?
     // Another process writes the marker while the plan is in hand.
     put("${dst}/photos/.nobackup", "")?
-    let j: hifz.journal.Journal = hifz.journal.of_plan(plan)
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan, src, dst, rules)
     let done: hifz.disk.Done = hifz.disk.apply(src, dst, rules, journal_path, j, 100u64)?
     assert hifz.disk.count(done, hifz.exec.Outcome.Refused) == 1u64
     assert there("${dst}/photos/c.jpg")
@@ -160,7 +160,7 @@ test "a dangling intent is re-run and recorded"{ provide { std.sys.SystemFs } {
     put("${dst}/gone.txt", "x")?
     let journal_path: str = "${root}/journal.txt"
     let _plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "gone.txt", op: hifz.plan.Op.Delete, reason: "only at the destination" }]
-    put(journal_path, "hifz-journal 1\nline 0 delete gone.txt\nintent 0\n")?
+    put(journal_path, "hifz-journal 2\nsrc ${src}\ndst ${dst}\nline 0 delete gone.txt\nintent 0\n")?
     let text: str = std.sys.Fs.read_text(journal_path)?
     let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
@@ -190,7 +190,7 @@ test "a copy onto the other kind is refused, and nothing is touched"{ provide { 
     put("${src}/x", "file")?
     let journal_path: str = "${root}/journal.txt"
     let _plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "x", op: hifz.plan.Op.Copy, reason: "only in the source" }]
-    put(journal_path, "hifz-journal 1\nline 0 copy x\n")?
+    put(journal_path, "hifz-journal 2\nsrc ${src}\ndst ${dst}\nline 0 copy x\n")?
     let j: hifz.journal.Journal = match (hifz.journal.parse(std.sys.Fs.read_text(journal_path)?)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {

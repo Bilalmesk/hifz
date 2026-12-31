@@ -144,12 +144,21 @@ guard exists for.
 `journal.blood` is the record on disk, and it is deliberately dumb text:
 
 ```
-hifz-journal 1
+hifz-journal 2
+src /home/me/photos
+dst /mnt/backup/photos
+rule ifpresent .nobackup
 line 0 delete junk
 line 1 skip notes
 out 0 done
 ```
 
+- **The header names the trees and the rules.** A journal is a plan for one source, one destination
+  and one set of rules, and it says which. `--resume` refuses a journal planned for other trees, or
+  under other rules, with exit 2 and nothing touched. Before this, a journal was its own authority:
+  `--resume old --apply srcA dstA` would take the actions of a plan made for `srcB`/`dstB` and
+  delete them from `dstA`. A journal from version 1 does not say, so it cannot be resumed; plan
+  again.
 - **One line per action, one line per outcome**, in plan order. A path is the rest of its line, so a
   path with a space in it is fine; a path with a newline in it is refused at the point the journal is
   written, because it cannot be represented on one line.
@@ -243,6 +252,13 @@ proved, and the tests were written by the same person as the executor.
   cut. There is no durability proof.
 - **The journal records actions and outcomes, not reasons.** A resumed line's note says it came from
   the record; the plan's own reason for that line is not carried.
+- **The journal's trees are compared as written.** `/a/b` and `/a/./b` are the same directory and
+  different strings, so a resume spelled differently from the plan is refused. That is strict, not
+  wrong: it fails towards refusing rather than towards deleting.
+- **The header check is tested, not modelled.** That a resume refuses another tree is a check on a
+  file's header, not on the ordering of effects, so it lives in the tests rather than in the model.
+  The modelled invariants are the four about effects: never delete what is protected, never act
+  beyond the plan, never act without a record, never forget a record.
 - **The snapshot is not in the journal.** A resumed run measures "appeared since the plan" from the
   resume point, not from the original plan.
 - **An unprotected file that appears inside a directory the plan deletes is deleted with it.** That
@@ -286,7 +302,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 35 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 37 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

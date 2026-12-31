@@ -4,7 +4,10 @@
 /// reader that refuses anything it does not recognise. A file whose last line is unfinished is
 /// refused rather than guessed at: a half-written record is not a record.
 ///
-///     hifz-journal 1
+///     hifz-journal 2
+///     src /home/me/photos
+///     dst /mnt/backup/photos
+///     rule ifpresent .nobackup
 ///     line 0 delete junk
 ///     line 1 skip notes
 ///     out 0 done
@@ -26,6 +29,11 @@ pub struct Record {
 
 /// A journal read back from disk.
 pub struct Journal {
+    /// The source the plan was made from, and the destination it was made for. A resume applies a
+    /// plan to trees, so the record has to say which trees it was made for.
+    pub src: str,
+    pub dst: str,
+    pub rules: hifz.plan.Rules,
     pub lines: Vec<PlanLine>,
     pub outs: Vec<Record>,
     /// The line an effect was started for but never finished, if the run died in between.
@@ -33,7 +41,7 @@ pub struct Journal {
 }
 
 /// The first line of every journal this program writes.
-const HEADER: str = "hifz-journal 1"
+const HEADER: str = "hifz-journal 2"
 
 /// The bytes of `s`, for `std.sys.Fs.write`.
 pub fn bytes_of(s: str) -> Vec<u8> {
@@ -50,10 +58,25 @@ pub fn journalable(path: str) -> bool {
 }
 
 /// The journal for `plan`, with no outcomes yet.
-pub fn write_plan(plan: [hifz.plan.Action]) -> str {
-    let out: str = "${HEADER}\n"
+pub fn write_plan(plan: [hifz.plan.Action], src: str, dst: str, rules: hifz.plan.Rules) -> str {
+    let out: str = header_of(src, dst, rules)
     for i in 0..plan.len() {
         out.push("line ${i} ${hifz.plan.op_name(plan[i].op)} ${plan[i].path}\n")
+    }
+    out
+}
+
+/// The header block: the version, the trees the plan was made for, and the rules it was made under.
+/// Every rewrite of the journal starts with this, so the record always says what it is a record of.
+pub fn header_of(src: str, dst: str, rules: hifz.plan.Rules) -> str {
+    let out: str = "${HEADER}\n"
+    out.push("src ${src}\n")
+    out.push("dst ${dst}\n")
+    for i in 0..rules.exclude_if_present.len() {
+        out.push("rule ifpresent ${rules.exclude_if_present[i]}\n")
+    }
+    for i in 0..rules.exclude.len() {
+        out.push("rule exclude ${rules.exclude[i]}\n")
     }
     out
 }
@@ -109,6 +132,12 @@ pub fn parse(text: str) -> Result<Journal, str> {
     let lines: Vec<PlanLine> = []
     let outs: Vec<Record> = []
     let intent: Option<u64> = Option<u64>.None
+    let src: str = ""
+    let dst: str = ""
+    let has_src: bool = false
+    let has_dst: bool = false
+    let if_present: Vec<str> = []
+    let excluded: Vec<str> = []
     let seen: Vec<str> = std.text.split(text, "\n")
     for i in 0..seen.len() {
         let l: str = seen[i]
@@ -117,7 +146,30 @@ pub fn parse(text: str) -> Result<Journal, str> {
         match (parts[0]) {
             "hifz-journal" => {
                 if i != 0u64 { return Result.Err { error: "the header is not the first line" } }
-                if parts.len() != 2u64 || parts[1] != "1" { return Result.Err { error: "unknown journal version" } }
+                if parts.len() != 2u64 || parts[1] != "2" { return Result.Err { error: "unknown journal version" } }
+            },
+            "src" => {
+                let two: Vec<str> = std.text.splitn(l, " ", 2)
+                if two.len() != 2u64 || two[1].len() == 0u64 { return Result.Err { error: "the journal does not say which source it was planned from" } }
+                if has_src { return Result.Err { error: "the journal names its source twice" } }
+                src = two[1].clone()
+                has_src = true
+            },
+            "dst" => {
+                let two: Vec<str> = std.text.splitn(l, " ", 2)
+                if two.len() != 2u64 || two[1].len() == 0u64 { return Result.Err { error: "the journal does not say which destination it was planned for" } }
+                if has_dst { return Result.Err { error: "the journal names its destination twice" } }
+                dst = two[1].clone()
+                has_dst = true
+            },
+            "rule" => {
+                let three: Vec<str> = std.text.splitn(l, " ", 3)
+                if three.len() != 3u64 { return Result.Err { error: "a rule line is missing a field" } }
+                match (three[1]) {
+                    "ifpresent" => if_present.push(three[2].clone()),
+                    "exclude" => excluded.push(three[2].clone()),
+                    _ => return Result.Err { error: "a rule line names a rule this program did not write" },
+                }
             },
             "line" => {
                 if parts.len() != 4u64 { return Result.Err { error: "a plan line is missing a field" } }
@@ -163,17 +215,58 @@ pub fn parse(text: str) -> Result<Journal, str> {
     if !text.starts_with(HEADER) {
         return Result.Err { error: "the header is not the first line" }
     }
-    Result.Ok { value: Journal { lines, outs, intent } }
+    if !has_src || !has_dst {
+        return Result.Err { error: "the journal does not say which trees it was planned for" }
+    }
+    let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: if_present, exclude: excluded }
+    Result.Ok { value: Journal { src, dst, rules, lines, outs, intent } }
 }
 
 /// A fresh journal for `plan`, with nothing decided yet.
-pub fn of_plan(plan: [hifz.plan.Action]) -> Journal {
+pub fn of_plan(plan: [hifz.plan.Action], src: str, dst: str, rules: hifz.plan.Rules) -> Journal {
     let lines: Vec<PlanLine> = []
     for i in 0..plan.len() {
         lines.push(PlanLine { seq: i, op: plan[i].op, path: plan[i].path.clone() })
     }
     let outs: Vec<Record> = []
-    Journal { lines, outs, intent: Option<u64>.None }
+    Journal { src: src.clone(), dst: dst.clone(), rules: rules.clone(), lines, outs, intent: Option<u64>.None }
+}
+
+/// `s` is in `list`.
+fn in_list(list: [str], s: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == s { return true }
+    }
+    false
+}
+
+/// The two lists hold the same strings, in any order. Rule order does not change the plan.
+fn same_list(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !in_list(b, a[i]) { return false }
+    }
+    true
+}
+
+/// The two rule sets say the same thing, in any order.
+pub fn same_rules(a: hifz.plan.Rules, b: hifz.plan.Rules) -> bool {
+    same_list(a.exclude_if_present, b.exclude_if_present) && same_list(a.exclude, b.exclude)
+}
+
+/// Why this journal may not be resumed against these trees and rules, or `.None` when it may.
+///
+/// A journal is a plan for one source and one destination under one set of rules. Applying it to
+/// other trees would take the plan's actions somewhere the plan never looked, which is the whole
+/// thing this program exists to refuse.
+pub fn mismatch(j: Journal, src: str, dst: str, rules: hifz.plan.Rules) -> Option<str> {
+    if j.src != src || j.dst != dst {
+        return .Some("this journal was planned for ${j.src} -> ${j.dst}, not ${src} -> ${dst}; plan again for these trees")
+    }
+    if !same_rules(j.rules, rules) {
+        return .Some("this journal was planned with different rules; plan again")
+    }
+    Option<str>.None
 }
 
 /// The plan a journal describes, with reasons taken from the journal rather than recomputed.
@@ -229,5 +322,5 @@ pub fn with_outcomes(j: Journal, steps: [hifz.exec.Step]) -> str {
     for i in j.outs.len()..steps.len() {
         out.push(out_line(i, steps[i].outcome, steps[i].note.clone()))
     }
-    "${HEADER}\n${out}"
+    "${header_of(j.src, j.dst, j.rules)}${out}"
 }

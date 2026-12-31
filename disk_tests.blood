@@ -213,6 +213,34 @@ test "a delete takes a nested tree apart one entry at a time"{ provide { std.sys
     }
 }
 
+/// The limit the bottom-up delete does not close, pinned as a test rather than left as prose: an
+/// entry that appears inside a directory the plan deletes is seen by the guard's walk, so it is
+/// unprotected and it goes with the directory. What the record does is say how many entries went.
+test "an entry that appears inside a planned delete is deleted with it"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("appear")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all("${dst}/dir")?
+    let src_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src)?
+    let dst_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst)?
+    let rules: hifz.plan.Rules = no_rules()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let journal_path: str = "${root}/journal.txt"
+    put(journal_path, hifz.journal.write_plan(plan, src, dst, rules))?
+    // It appears after the plan, and it is not protected: nothing stops it going with the directory.
+    put("${dst}/dir/surprise.txt", "x")?
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan, src, dst, rules)
+    let done: hifz.disk.Done = hifz.disk.apply(src, dst, rules, journal_path, j, 100u64)?
+    assert hifz.disk.count(done, hifz.exec.Outcome.Done) == 1u64
+    assert hifz.disk.count(done, hifz.exec.Outcome.Refused) == 0u64
+    assert !there("${dst}/dir")
+    let text: str = std.sys.Fs.read_text(journal_path)?
+    assert std.text.contains(text, "deleted 2 entries, one at a time")
+    }
+}
+
 test "a copy onto the other kind is refused, and nothing is touched"{ provide { std.sys.SystemFs } {
     let root: str = fresh("clash")
     let src: str = "${root}/src"

@@ -273,10 +273,13 @@ proved, and the tests were written by the same person as the executor.
   so something can appear in that window. Deletes are narrowed as far as this design goes without it:
   nothing in the delete path is recursive, every entry is checked against the rule as it is removed
   rather than once for the subtree, and a directory is removed with `rmdir`, which only succeeds when
-  it is empty. So an entry that appears inside a directory in the window makes that directory's
-  removal fail instead of being carried away with it, and the recursive-delete class of loss is gone.
-  The race itself remains: a protected file that appears between the check and its own `unlink` is
-  deleted, because those are still two steps.
+  it is empty. So a directory is removed only once nothing is left in it: an entry that appears after
+  the walk of that directory and before its removal makes the removal fail instead of being carried
+  away with it, and the recursive-delete class of loss is gone. An entry that is in the walk but not
+  in the plan is a different case and is not closed: it is unprotected, the guard sees it, and it goes
+  with the directory. The record says how many entries went, and a test pins that case, so the
+  narrowing is not mistaken for a guarantee it does not give. The race itself remains: a protected file
+  that appears between the check and its own `unlink` is deleted, because those are still two steps.
 - **Closing that race needs a per-platform effect layer, which is not built.** The check and the
   delete become one step with `unlinkat` relative to a nofollow directory fd. Blood does make that
   available to a program: it is not a toolchain limit, it is the package's `.Ffi` capability, which
@@ -353,7 +356,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 39 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 40 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

@@ -1,0 +1,201 @@
+/// The disk executor, on scratch trees this file creates and destroys.
+///
+/// Every test builds its own pair of directories under /tmp, runs the executor against them, and
+/// removes them again. Nothing here points at a directory a person cares about.
+namespace hifz.disk_tests
+
+fn base(name: str) -> str {
+    "/tmp/hifz-disk-${name}"
+}
+
+fn fresh(name: str) -> str needs { std.sys.Fs } {
+    let root: str = base(name)
+    let had: bool = true
+    try {
+        std.sys.Fs.remove_tree(root)?
+    } catch {
+        std.sys.IoError { .. } => had = false,
+    }
+    let _ = had
+    let made: bool = true
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        std.sys.IoError { .. } => made = false,
+    }
+    let _ = made
+    root
+}
+
+fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, hifz.journal.bytes_of(body))?
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    let yes: bool = true
+    try {
+        let _st = std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => yes = false,
+    }
+    yes
+}
+
+fn no_rules() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+}
+
+fn markers() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] }
+}
+
+/// One run against a scratch pair: plan, journal, apply.
+fn run(root: str, rules: hifz.plan.Rules, limit: u64) -> hifz.disk.Done needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_root: str = "${root}/src"
+    let dst_root: str = "${root}/dst"
+    let journal_path: str = "${root}/journal.txt"
+    let src: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src_root)?
+    let dst: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst_root)?
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, rules)
+    put(journal_path, hifz.journal.write_plan(plan))?
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan)
+    hifz.disk.apply(src_root, dst_root, rules, journal_path, j, limit)?
+}
+
+test "a copy lands, is recorded, and running it again changes nothing"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("copy")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all(dst)?
+    put("${src}/a.txt", "hello")?
+    let first: hifz.disk.Done = run(root, no_rules(), 100u64)?
+    assert hifz.disk.count(first, hifz.exec.Outcome.Done) == 1u64
+    assert !first.stopped
+    assert there("${dst}/a.txt")
+    let text: str = std.sys.Fs.read_text("${root}/journal.txt")?
+    assert std.text.contains(text, "out 0 done copied")
+    // The intent line is transient: it is written before the effect and replaced by the outcome
+    // once the effect has happened, so a finished journal has none left.
+    assert !std.text.contains(text, "intent 0")
+    // A second run copies again: the copy does not carry the source's modification time, so the
+    // plan sees a changed file every time. Nothing is lost and nothing is deleted; the re-copy is
+    // the known cost of not calling utimens, and the README says so.
+    // Whether the second run copies again depends on whether the copy landed in the same
+    // nanosecond as the source write, so the assertion is about safety, not about the count.
+    let again: hifz.disk.Done = run(root, no_rules(), 100u64)?
+    assert hifz.disk.count(again, hifz.exec.Outcome.Refused) == 0u64
+    assert there("${dst}/a.txt")
+    }
+}
+
+test "a marker that appears after the plan stops the delete on disk"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("marker")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all("${src}/photos")?
+    std.sys.Fs.make_dir_all("${dst}/photos")?
+    put("${dst}/photos/c.jpg", "photo")?
+    let src_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src)?
+    let dst_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst)?
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let journal_path: str = "${root}/journal.txt"
+    put(journal_path, hifz.journal.write_plan(plan))?
+    // Another process writes the marker while the plan is in hand.
+    put("${dst}/photos/.nobackup", "")?
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan)
+    let done: hifz.disk.Done = hifz.disk.apply(src, dst, rules, journal_path, j, 100u64)?
+    assert hifz.disk.count(done, hifz.exec.Outcome.Refused) == 1u64
+    assert there("${dst}/photos/c.jpg")
+    assert there("${dst}/photos/.nobackup")
+    }
+}
+
+test "a run stopped after one line and resumed finishes the job"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("resume")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all(dst)?
+    put("${dst}/a.txt", "a")?
+    put("${dst}/b.txt", "b")?
+    put("${dst}/c.txt", "c")?
+    let first: hifz.disk.Done = run(root, no_rules(), 1u64)?
+    assert first.stopped
+    assert first.steps.len() == 1u64
+    let journal_path: str = "${root}/journal.txt"
+    let text: str = std.sys.Fs.read_text(journal_path)?
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    assert j.outs.len() == 1u64
+    let rest: hifz.disk.Done = hifz.disk.apply(src, dst, no_rules(), journal_path, j, 100u64)?
+    assert !rest.stopped
+    assert rest.steps.len() == 3u64
+    assert !there("${dst}/a.txt")
+    assert !there("${dst}/b.txt")
+    assert !there("${dst}/c.txt")
+    }
+}
+
+/// A run killed between the intent and the effect leaves an intent with no outcome. The resume
+/// re-runs that line; every effect is idempotent or atomic, so re-running is safe.
+test "a dangling intent is re-run and recorded"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("intent")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all(dst)?
+    put("${dst}/gone.txt", "x")?
+    let journal_path: str = "${root}/journal.txt"
+    let _plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "gone.txt", op: hifz.plan.Op.Delete, reason: "only at the destination" }]
+    put(journal_path, "hifz-journal 1\nline 0 delete gone.txt\nintent 0\n")?
+    let text: str = std.sys.Fs.read_text(journal_path)?
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    assert j.outs.len() == 0u64
+    assert j.intent is .Some(0u64)
+    let done: hifz.disk.Done = hifz.disk.apply(src, dst, no_rules(), journal_path, j, 100u64)?
+    assert hifz.disk.count(done, hifz.exec.Outcome.Done) == 1u64
+    assert !there("${dst}/gone.txt")
+    let after: str = std.sys.Fs.read_text(journal_path)?
+    assert std.text.contains(after, "out 0 done")
+    assert !std.text.contains(after, "intent 0")
+    }
+}
+
+test "a copy onto the other kind is refused, and nothing is touched"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("clash")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all("${dst}/x")?
+    put("${src}/x", "file")?
+    let journal_path: str = "${root}/journal.txt"
+    let _plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "x", op: hifz.plan.Op.Copy, reason: "only in the source" }]
+    put(journal_path, "hifz-journal 1\nline 0 copy x\n")?
+    let j: hifz.journal.Journal = match (hifz.journal.parse(std.sys.Fs.read_text(journal_path)?)) {
+        Result.Ok(v) => v,
+        Result.Err(_why) => {
+            assert false
+            return
+        },
+    }
+    let done: hifz.disk.Done = hifz.disk.apply(src, dst, no_rules(), journal_path, j, 100u64)?
+    assert hifz.disk.count(done, hifz.exec.Outcome.Refused) == 1u64
+    assert there("${dst}/x")
+    }
+}

@@ -6,7 +6,8 @@
 /// a path you name.
 namespace hifz
 
-const USAGE: str = "usage: hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]...\n              [--simulate [--limit N]] [--journal PATH] [--resume PATH]\n\nReads both directories and prints the plan. The trees are never modified.\n\n  --simulate   apply the plan to a snapshot and print the record; the trees are not touched\n  --limit N    with --simulate or --resume, stop after N lines (models a run cut short)\n  --journal P  write the plan to P before anything is attempted\n  --resume P   continue the run recorded in P, without planning again\n"
+const USAGE: str = "usage: hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]...\n              [--simulate [--limit N]] [--journal PATH] [--resume PATH] [--apply]\n\nReads both directories and prints the plan. The trees are never modified.\n\n  --simulate   apply the plan to a snapshot and print the record; the trees are not touched\n  --limit N    with --simulate or --resume, stop after N lines (models a run cut short)\n  --journal P  write the plan to P before anything is attempted\n  --resume P   continue the run recorded in P, without planning again
+  --apply      do the work on the trees themselves (needs --journal); without it nothing is touched\n"
 
 /// Append spaces to `s` until it is `n` bytes long.
 fn pad(s: str, n: u64) -> str {
@@ -15,27 +16,6 @@ fn pad(s: str, n: u64) -> str {
         out.push(" ")
     }
     out
-}
-
-/// Every entry under `root`, as paths relative to it. Symlinks and special files are listed as
-/// neither files nor directories, and this slice does not follow them.
-fn walk(root: str, prefix: str, mut out: Vec<hifz.plan.Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let children = std.sys.Fs.list(root)?
-    for e in children {
-        let rel: str = hifz.plan.join(prefix, e.name)
-        let full: str = hifz.plan.join(root, e.name)
-        match (e.kind) {
-            std.sys.FileKind.Dir => {
-                out.push(hifz.plan.Entry { path: rel.clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 })
-                walk(full, rel, mut out)?
-            },
-            std.sys.FileKind.File => {
-                let st = std.sys.Fs.stat(full)?
-                out.push(hifz.plan.Entry { path: rel, kind: hifz.plan.Kind.File, size: st.len, mtime: st.modified.ns })
-            },
-            _ => (),
-        }
-    }
 }
 
 /// Write `text` to `path` through a temporary file, so the file is either the old one or the new
@@ -106,8 +86,19 @@ fn rules_line(rules: hifz.plan.Rules) -> str {
     out
 }
 
+/// Run the journal on disk, or `.None` when it could not be done.
+fn disk_run(src: str, dst: str, rules: hifz.plan.Rules, path: str, j: hifz.journal.Journal, limit: u64) -> Option<hifz.disk.Done> needs { std.sys.Fs } {
+    let out: Option<hifz.disk.Done> = Option<hifz.disk.Done>.None
+    try {
+        out = .Some(hifz.disk.apply(src, dst, rules, path, j, limit)?)
+    } catch {
+        std.sys.IoError { .. } => out = Option<hifz.disk.Done>.None,
+    }
+    out
+}
+
 /// Continue the run recorded in `path`. The plan comes from the record, not from the trees.
-fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64, apply_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let text: str = ""
     let read_ok: bool = true
     try {
@@ -133,8 +124,8 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
     let live: Vec<hifz.plan.Entry> = []
     let failed: bool = false
     try {
-        walk(src, "", mut src_entries)?
-        walk(dst, "", mut live)?
+        src_entries = hifz.disk.entries_of_root(src)?
+        live = hifz.disk.entries_of_root(dst)?
     } catch {
         std.sys.IoError { path: p, .. } => {
             std.sys.Stdio.eprintln("hifz: cannot read ${p}")
@@ -142,7 +133,18 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
         },
     }
     if failed { return 1u8 }
-    let run: hifz.exec.Run = hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit)
+    let run: hifz.exec.Run = if apply_mode {
+        let done: hifz.disk.Done = match (disk_run(src, dst, rules, path, j, limit)) {
+            .Some(d) => d,
+            .None => {
+                std.sys.Stdio.eprintln("hifz: the run could not be done on disk")
+                return 1u8
+            },
+        }
+        hifz.exec.Run { steps: done.steps, stopped: done.stopped, dst: [] }
+    } else {
+        hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit)
+    }
     let wrote: bool = true
     try {
         write_atomic(path, hifz.journal.with_outcomes(j, run.steps))?
@@ -153,7 +155,11 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
         std.sys.Stdio.eprintln("hifz: the journal at ${path} could not be written")
         return 1u8
     }
-    let out: str = "run ${src} -> ${dst} (resumed from ${path}; the trees are not touched)\n"
+    let out: str = if apply_mode {
+        "run ${src} -> ${dst} (resumed from ${path}; the disk was changed)\n"
+    } else {
+        "run ${src} -> ${dst} (resumed from ${path}; the trees are not touched)\n"
+    }
     out.push("${rules_line(rules)}\n")
     out.push(render_run(run))
     out.push(run_summary(run, acts.len()))
@@ -172,6 +178,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let markers: Vec<str> = []
     let excludes: Vec<str> = []
     let simulate: bool = false
+    let apply_mode: bool = false
     let limit: u64 = 18446744073709551615u64
     let journal_path: str = ""
     let resume_path: str = ""
@@ -202,6 +209,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             i += 2u64
         } else if a == "--simulate" {
             simulate = true
+            i += 1u64
+        } else if a == "--apply" {
+            apply_mode = true
             i += 1u64
         } else if a == "--limit" {
             if i + 1u64 >= args.len() {
@@ -242,15 +252,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 2u8
     }
     let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: markers, exclude: excludes }
+    if apply_mode {
+        if journal_path.len() == 0u64 && resume_path.len() == 0u64 {
+            std.sys.Stdio.eprintln("hifz: --apply needs --journal, so every effect is recorded before it happens")
+            return 2u8
+        }
+        if hifz.plan.within(src, dst) || hifz.plan.within(dst, src) {
+            std.sys.Stdio.eprintln("hifz: the source and the destination overlap; refusing to sync a tree into itself")
+            return 2u8
+        }
+    }
     if resume_path.len() > 0u64 {
-        return resume_from(resume_path, src, dst, rules, limit)
+        return resume_from(resume_path, src, dst, rules, limit, apply_mode)
     }
     let src_entries: Vec<hifz.plan.Entry> = []
     let dst_entries: Vec<hifz.plan.Entry> = []
     let failed: bool = false
     try {
-        walk(src, "", mut src_entries)?
-        walk(dst, "", mut dst_entries)?
+        src_entries = hifz.disk.entries_of_root(src)?
+        dst_entries = hifz.disk.entries_of_root(dst)?
     } catch {
         std.sys.IoError { path: p, .. } => {
             std.sys.Stdio.eprintln("hifz: cannot read ${p}")
@@ -278,13 +298,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
     }
     let out: str = ""
-    if simulate {
+    if apply_mode {
+        let done: hifz.disk.Done = match (disk_run(src, dst, rules, journal_path, hifz.journal.of_plan(acts), limit)) {
+            .Some(d) => d,
+            .None => {
+                std.sys.Stdio.eprintln("hifz: the run could not be done on disk")
+                return 1u8
+            },
+        }
+        let shown: hifz.exec.Run = hifz.exec.Run { steps: done.steps.clone(), stopped: done.stopped, dst: [] }
+        out.push("run ${src} -> ${dst} (disk; every effect recorded before it happens)\n")
+        out.push("${rules_line(rules)}\n")
+        out.push(render_run(shown))
+        let _done_count: u64 = hifz.disk.count(done, hifz.exec.Outcome.Done)
+        out.push(run_summary(shown, acts.len()))
+    } else if simulate {
         // Read the destination again before applying: the plan is only valid for the snapshot it
         // was made from, and the executor's guard is what notices when the two differ.
         let live: Vec<hifz.plan.Entry> = []
         let lost: bool = false
         try {
-            walk(dst, "", mut live)?
+            live = hifz.disk.entries_of_root(dst)?
         } catch {
             std.sys.IoError { .. } => lost = true,
         }

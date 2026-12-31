@@ -1,0 +1,224 @@
+/// The disk executor: the same plan, the same guard, real effects, and a record written before
+/// each effect.
+///
+/// The order is the model's order. For every line: write `intent <seq>` to the journal, do the
+/// effect, write the outcome. A run that dies in between leaves an intent without an outcome, and a
+/// resume re-runs that line — safe because every effect is either idempotent (a delete of something
+/// already gone, a mkdir) or replaced atomically (a copy through a temporary name and a rename).
+///
+/// The guard is the same rule as the snapshot executor: a delete is refused when the path, or
+/// anything under it, is protected in the live destination, checked against a fresh walk of the
+/// whole destination before every line.
+namespace hifz.disk
+
+/// What a disk run did.
+pub struct Done {
+    pub steps: Vec<hifz.exec.Step>,
+    pub stopped: bool,
+}
+
+/// Rewrite the journal at `path`, through a temporary file and a rename.
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp: str = "${path}.tmp"
+    std.sys.Fs.write(tmp, hifz.journal.bytes_of(text))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Every entry under `root`, as paths relative to it.
+fn walk(root: str, prefix: str, mut out: Vec<hifz.plan.Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let children = std.sys.Fs.list(root)?
+    for e in children {
+        let rel: str = hifz.plan.join(prefix, e.name)
+        let full: str = hifz.plan.join(root, e.name)
+        match (e.kind) {
+            std.sys.FileKind.Dir => {
+                out.push(hifz.plan.Entry { path: rel.clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 })
+                walk(full, rel, mut out)?
+            },
+            std.sys.FileKind.File => {
+                let st = std.sys.Fs.stat(full)?
+                out.push(hifz.plan.Entry { path: rel, kind: hifz.plan.Kind.File, size: st.len, mtime: st.modified.ns })
+            },
+            _ => (),
+        }
+    }
+}
+
+/// The tree at `root`, as entries for the core.
+pub fn entries_of_root(root: str) -> Vec<hifz.plan.Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<hifz.plan.Entry> = []
+    walk(root, "", mut out)?
+    out
+}
+
+/// The whole destination tree, or `.None` when it cannot be read.
+fn live_tree(dst_root: str) -> Option<Vec<hifz.plan.Entry>> needs { std.sys.Fs } {
+    let out: Vec<hifz.plan.Entry> = []
+    let ok: bool = true
+    try {
+        walk(dst_root, "", mut out)?
+    } catch {
+        std.sys.IoError { .. } => ok = false,
+    }
+    if ok { .Some(out) } else { Option<Vec<hifz.plan.Entry>>.None }
+}
+
+/// The first path at or under `rel` that the live tree protects, or `.None`.
+fn protected_in(src: [hifz.plan.Entry], live: [hifz.plan.Entry], rel: str, rules: hifz.plan.Rules) -> Option<str> {
+    match (hifz.plan.protected(rel, src, live, rules)) {
+        .Some(_why) => return .Some(rel.clone()),
+        .None => (),
+    }
+    for i in 0..live.len() {
+        if live[i].path != rel && hifz.plan.within(live[i].path, rel) {
+            match (hifz.plan.protected(live[i].path, src, live, rules)) {
+                .Some(_why) => return .Some(live[i].path.clone()),
+                .None => (),
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Apply the plan a journal describes to the trees at `src_root` and `dst_root`.
+///
+/// Lines already decided in `j` are not touched. `limit` caps how many lines this call applies, so
+/// a run can be stopped on purpose and picked up later.
+pub fn apply(
+    src_root: str,
+    dst_root: str,
+    rules: hifz.plan.Rules,
+    journal_path: str,
+    j: hifz.journal.Journal,
+    limit: u64,
+) -> Done needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan: Vec<hifz.plan.Action> = hifz.journal.plan_of(j)
+    let src: Vec<hifz.plan.Entry> = []
+    walk(src_root, "", mut src)?
+    let steps: Vec<hifz.exec.Step> = []
+    for i in 0..j.outs.len() {
+        let prior: Vec<hifz.exec.Step> = hifz.journal.prior_of(j)
+        steps.push(hifz.exec.Step {
+            path: prior[i].path.clone(),
+            op: prior[i].op,
+            outcome: prior[i].outcome,
+            note: prior[i].note.clone(),
+        })
+    }
+    let fresh: u64 = 0
+    let stopped: bool = for i in j.outs.len()..plan.len() {
+        if fresh >= limit {
+            break true
+        }
+        let rel: str = plan[i].path
+        let op: hifz.plan.Op = plan[i].op
+        // The record first: this line is about to happen.
+        save(journal_path, hifz.journal.with_intent(j, i))?
+        let live: Option<Vec<hifz.plan.Entry>> = live_tree(dst_root)
+        let step: hifz.exec.Step = match (live) {
+            .None => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination could not be read" },
+            .Some(tree) => match (op) {
+                hifz.plan.Op.Copy => copy_one(src, tree, src_root, dst_root, rel),
+                hifz.plan.Op.Delete => delete_one(src, tree, dst_root, rel, rules),
+                _ => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Skipped, note: "no action" },
+            },
+        }
+        steps.push(step)
+        save(journal_path, hifz.journal.with_outcomes(j, steps))?
+        fresh += 1u64
+    } else {
+        false
+    }
+    Done { steps, stopped }
+}
+
+/// Copy the source entry at `rel` to the destination.
+fn copy_one(
+    src: [hifz.plan.Entry],
+    live: [hifz.plan.Entry],
+    src_root: str,
+    dst_root: str,
+    rel: str,
+) -> hifz.exec.Step needs { std.sys.Fs } {
+    let op: hifz.plan.Op = hifz.plan.Op.Copy
+    let ks: hifz.plan.Kind = match (hifz.plan.kind_in(rel, src)) {
+        .Some(k) => k,
+        .None => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the source no longer has it" },
+    }
+    match (hifz.plan.kind_in(rel, live)) {
+        .Some(kd) => {
+            if kd != ks {
+                return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination has the other kind here" }
+            }
+        },
+        .None => (),
+    }
+    let from: str = hifz.plan.join(src_root, rel)
+    let to: str = hifz.plan.join(dst_root, rel)
+    let ok: bool = true
+    if ks is hifz.plan.Kind.Dir {
+        try {
+            std.sys.Fs.make_dir_all(to)?
+        } catch {
+            std.sys.IoError { .. } => ok = false,
+        }
+    } else {
+        let tmp: str = "${to}.hifz-tmp"
+        try {
+            let bytes: Vec<u8> = std.sys.Fs.read(from)?
+            std.sys.Fs.write(tmp, bytes)?
+            std.sys.Fs.rename(tmp, to)?
+        } catch {
+            std.sys.IoError { .. } => ok = false,
+        }
+    }
+    if ok {
+        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Done, note: "copied" }
+    } else {
+        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the copy failed" }
+    }
+}
+
+/// Delete the destination entry at `rel`, if nothing at or under it is protected.
+fn delete_one(
+    src: [hifz.plan.Entry],
+    live: [hifz.plan.Entry],
+    dst_root: str,
+    rel: str,
+    rules: hifz.plan.Rules,
+) -> hifz.exec.Step needs { std.sys.Fs } {
+    let op: hifz.plan.Op = hifz.plan.Op.Delete
+    match (hifz.plan.kind_in(rel, live)) {
+        .None => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Skipped, note: "already gone" },
+        .Some(_k) => (),
+    }
+    match (protected_in(src, live, rel, rules)) {
+        .Some(why) => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "protected in the live tree: ${why}" },
+        .None => (),
+    }
+    let target: str = hifz.plan.join(dst_root, rel)
+    let ok: bool = true
+    try {
+        if hifz.plan.is_dir(rel, live) {
+            std.sys.Fs.remove_tree(target)?
+        } else {
+            std.sys.Fs.remove(target)?
+        }
+    } catch {
+        std.sys.IoError { .. } => ok = false,
+    }
+    if ok {
+        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Done, note: "deleted" }
+    } else {
+        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the delete failed" }
+    }
+}
+
+/// How many lines of `done` ended with `outcome`.
+pub fn count(done: Done, outcome: hifz.exec.Outcome) -> u64 {
+    let n: u64 = 0
+    for i in 0..done.steps.len() {
+        if done.steps[i].outcome == outcome { n += 1 }
+    }
+    n
+}

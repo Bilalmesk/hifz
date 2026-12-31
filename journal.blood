@@ -28,6 +28,8 @@ pub struct Record {
 pub struct Journal {
     pub lines: Vec<PlanLine>,
     pub outs: Vec<Record>,
+    /// The line an effect was started for but never finished, if the run died in between.
+    pub intent: Option<u64>,
 }
 
 /// The first line of every journal this program writes.
@@ -106,6 +108,7 @@ pub fn parse(text: str) -> Result<Journal, str> {
     }
     let lines: Vec<PlanLine> = []
     let outs: Vec<Record> = []
+    let intent: Option<u64> = Option<u64>.None
     let seen: Vec<str> = std.text.split(text, "\n")
     for i in 0..seen.len() {
         let l: str = seen[i]
@@ -144,13 +147,33 @@ pub fn parse(text: str) -> Result<Journal, str> {
                 if seq >= lines.len() { return Result.Err { error: "an outcome names a line the journal does not have" } }
                 outs.push(Record { seq, outcome, note })
             },
+            "intent" => {
+                if parts.len() != 2u64 { return Result.Err { error: "an intent line is missing a field" } }
+                let seq: u64 = match (seq_of(parts[1])) {
+                    .Some(n) => n,
+                    .None => return Result.Err { error: "an intent line has no sequence number" },
+                };
+                if seq != outs.len() { return Result.Err { error: "an intent names a line that is not next" } }
+                if seq >= lines.len() { return Result.Err { error: "an intent names a line the journal does not have" } }
+                intent = .Some(seq)
+            },
             _ => return Result.Err { error: "the journal has a line this program did not write" },
         }
     }
     if !text.starts_with(HEADER) {
         return Result.Err { error: "the header is not the first line" }
     }
-    Result.Ok { value: Journal { lines, outs } }
+    Result.Ok { value: Journal { lines, outs, intent } }
+}
+
+/// A fresh journal for `plan`, with nothing decided yet.
+pub fn of_plan(plan: [hifz.plan.Action]) -> Journal {
+    let lines: Vec<PlanLine> = []
+    for i in 0..plan.len() {
+        lines.push(PlanLine { seq: i, op: plan[i].op, path: plan[i].path.clone() })
+    }
+    let outs: Vec<Record> = []
+    Journal { lines, outs, intent: Option<u64>.None }
 }
 
 /// The plan a journal describes, with reasons taken from the journal rather than recomputed.
@@ -178,6 +201,19 @@ pub fn prior_of(j: Journal) -> Vec<hifz.exec.Step> {
             note: j.outs[i].note.clone(),
         })
     }
+    out
+}
+
+/// The journal text with an intent line for `seq`, and the outcomes already decided.
+pub fn with_intent(j: Journal, seq: u64) -> str {
+    let out: str = "${HEADER}\n"
+    for i in 0..j.lines.len() {
+        out.push("line ${i} ${hifz.plan.op_name(j.lines[i].op)} ${j.lines[i].path}\n")
+    }
+    for i in 0..j.outs.len() {
+        out.push(out_line(j.outs[i].seq, j.outs[i].outcome, j.outs[i].note))
+    }
+    out.push("intent ${seq}\n")
     out
 }
 

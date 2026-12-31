@@ -4,9 +4,10 @@ A sync planner and executor whose exclusion rule is proved, not tested.
 
 hifz (حفظ, preservation) reads a source tree and a destination tree, applies the exclusion rules in
 force, prints the plan, writes that plan to a journal, and runs it over a snapshot of the destination
-while recording every line it attempts — and can stop anywhere and resume from the record. **It does
-not touch the trees.** The plan is a proposal; the executor applies it to an in-memory copy; the only
-file this program writes is the journal you name on the command line.
+while recording every line it attempts — and can stop anywhere and resume from the record. By default
+**it does not touch the trees**: the plan is a proposal and the executor applies it to an in-memory
+copy. With `--apply` it does the work on the trees themselves, one line at a time, journalled before
+each effect.
 
 The reason the project exists is one rule:
 
@@ -166,11 +167,55 @@ run stopped after 0, 1, 2 … 8 lines and then resumed ends with exactly the tre
 ends with, and with every line decided once. That is a test, not a proof — the proof for the run is
 the model above.
 
+## The disk executor
+
+`disk.blood` is the same plan and the same guard, with real effects:
+
+- **Record, then act, then record.** For every line: `intent <seq>` goes to the journal, then the
+  effect, then the outcome. A run killed in between leaves an intent with no outcome, and a resume
+  re-runs that line — safe because every effect is either idempotent (deleting what is already gone,
+  creating a directory) or atomic (a copy goes to a temporary name and is renamed into place).
+- **The guard reads the live tree, every line.** The destination is walked again before each effect,
+  and a delete is refused when the path, or anything under it, is protected *now*.
+- **Two refusals before it starts.** `--apply` without `--journal` is refused, so nothing happens
+  that is not recorded first; and a source and destination that overlap (one inside the other, or
+  the same path) is refused, so a tree cannot be synced into itself.
+- **Stops and resumes on disk.** `--apply --limit N` stops after N effects; `--resume P --apply`
+  picks up at the next undecided line, and a dangling intent is re-run.
+
+Measured on scratch trees the tests create and destroy, not on anyone's files:
+
+```
+$ ./hifz /tmp/scratch/src /tmp/scratch/dst --exclude-if-present .nobackup --journal /tmp/scratch/j.txt --apply
+run /tmp/scratch/src -> /tmp/scratch/dst (disk; every effect recorded before it happens)
+rules: --exclude-if-present .nobackup
+done   delete junk  (deleted)
+skip   keep   photos  (no action)
+skip   keep   photos/.nobackup  (no action)
+skip   keep   photos/a.jpg  (no action)
+skip   keep   photos/c.jpg  (no action)
+recorded 5 of 5 lines: 1 done, 0 refused, 4 skipped; ran to the end
+```
+
+`junk/` is gone from the destination; `photos/` and everything in it is untouched, because the
+marker protects it. Without `--apply` the same command prints the same plan and changes nothing.
+
 ## What is not proved
 
-- **The disk.** The executor applies to an in-memory snapshot. There is no `fsync`, no partial-write
-  recovery, no rename dance, no crash between two syscalls. Nothing here says a real interrupted
-  write is safe, because nothing here writes.
+- **The disk, beyond what is tested.** The disk executor is tested on scratch trees, not proved. What
+  is proved is the snapshot executor's protocol, which the disk executor follows line for line
+  (record, then act); what is tested is the disk path, including a run stopped after one effect and
+  resumed, a dangling intent, a marker appearing between plan and apply, and a copy onto the wrong
+  kind. There is no `fsync` of file data and no durability proof for the rename.
+- **Modification times are not preserved.** A copy does not carry the source's mtime, so the next
+  plan sees every copied file as changed and copies it again. Nothing is lost, but a second run is
+  not free. `utimens` is the fix and is not wired yet.
+- **The guard and the syscall are not one step.** The destination is checked, then the effect runs;
+  something can appear in that window. It is narrow, and a protected entry that appears before the
+  check is caught, but the window exists.
+- **The journal is rewritten whole for every line**, which is O(n²) writes and fine for a slice, not
+  for a million files. A copy reads the whole file into memory, so a very large file is a very large
+  allocation.
 - **Not arbitrary trees.** The core model covers four paths, the executor model three, one marker
   name, two levels of nesting and three rule sets each. A fifth path is outside both.
 - **The executor model allows any order; the executor applies in plan order.** So the proof covers
@@ -226,13 +271,14 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 30 tests: unit, two model checks, five gates, property tests
+blood test                      # 35 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point
+blood test 'hifz.disk_tests'    # the disk executor on scratch trees, including a stopped run
 blood build --release -o hifz
 ./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]... \
-       [--simulate [--limit N]] [--journal PATH] [--resume PATH]
+       [--simulate [--limit N]] [--journal PATH] [--resume PATH] [--apply]
 ```
 
 `verify`, the model-checking library, is a test dependency fetched from the Blood repository at the
@@ -302,12 +348,14 @@ Exit codes: 0 plan printed, 1 a tree or journal could not be read or written, 2 
 | --- | --- |
 | `plan.blood` | the decision core: pure, no I/O, no clock, no environment |
 | `exec.blood` | the executor: apply a plan to a snapshot, record every line, refuse when the live tree disagrees, resume from a record |
-| `journal.blood` | the record on disk: write the plan, append outcomes, read it back, refuse a damaged one |
+| `journal.blood` | the record on disk: write the plan, append intents and outcomes, read it back, refuse a damaged one |
+| `disk.blood` | the disk executor: real copies and deletes, record before each effect, guard on the live tree |
 | `proof.blood` | the core model's world: paths, rule sets, tree encoding, the specification, the wrong engine |
 | `exec_model.blood` | the executor model's world: recording, applying, appearing, stopping |
 | `proof_tests.blood` | the core model check and its gate |
 | `exec_tests.blood` | the executor model check, its four gates, and the executor's own tests |
 | `journal_tests.blood` | the journal round-trip, its refusals, and resume over every stop point |
+| `disk_tests.blood` | the disk executor on scratch trees: copy, refusal, stop and resume, dangling intent |
 | `plan_tests.blood` | examples, including the rclone case and the nested-exclusion case |
 | `properties_tests.blood` | random tree pairs, a second reading of the rule, the vacuity guard |
 | `main.blood` | the CLI: read two trees, print the plan or the run, write nothing |

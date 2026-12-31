@@ -189,7 +189,9 @@ out 0 done
   therefore writes O(n) bytes rather than rewriting the whole journal twice per line, which is O(n²)
   and was the limit that mattered most for a large tree. What that costs: a crash in the middle of an
   append can leave a torn last line, and a journal that ends mid-line is refused, so recovering from
-  that crash means planning again rather than resuming.
+  that crash means planning again rather than resuming. That replan is safe because the plan comes
+  from the two trees, never from the journal: the journal is what makes a resume cheap, and it is
+  never the authority for what may be done. A torn tail costs the saving, not the work.
 
   Measured on this machine, one run of 300 lines under `strace`, counting every `write` and
   `pwrite64`: the whole-file rewrite wrote 5,330,533 bytes in 602 calls; appending writes 26,978

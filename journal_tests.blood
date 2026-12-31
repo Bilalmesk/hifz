@@ -190,15 +190,15 @@ test "a file this program did not write is refused" {
         Result.Err(why) => assert why == "unknown journal version",
     }
     // A version 2 journal does not carry what a delete line expects to find, so it cannot authorise
-    // a delete: it is refused at parse the way version 1 is.
+    // a delete: it is refused at parse, and the refusal says what to do about it.
     match (hifz.journal.parse("hifz-journal 2\nsrc /a\ndst /b\nline 0 delete junk\n")) {
         Result.Ok(_j) => assert false,
-        Result.Err(why) => assert why == "unknown journal version",
+        Result.Err(why) => assert why == "this journal predates the expectation record, so it cannot be resumed; plan again",
     }
     // An older journal cannot say which trees it was planned for, so it cannot be resumed.
     match (hifz.journal.parse("hifz-journal 1\nsrc /a\ndst /b\nline 0 delete junk\n")) {
         Result.Ok(_j) => assert false,
-        Result.Err(why) => assert why == "unknown journal version",
+        Result.Err(why) => assert why == "this journal does not say which trees it was planned for, so it cannot be resumed; plan again",
     }
     match (hifz.journal.parse("hifz-journal 3\nsrc /a\nline 0 skip junk\n")) {
         Result.Ok(_j) => assert false,

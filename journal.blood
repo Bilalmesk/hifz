@@ -240,7 +240,14 @@ pub fn parse(text: str) -> Result<Journal, str> {
         match (parts[0]) {
             "hifz-journal" => {
                 if i != 0u64 { return Result.Err { error: "the header is not the first line" } }
-                if parts.len() != 2u64 || parts[1] != "3" { return Result.Err { error: "unknown journal version" } }
+                if parts.len() != 2u64 { return Result.Err { error: "the header is not the first line" } }
+                if parts[1] == "2" {
+                    return Result.Err { error: "this journal predates the expectation record, so it cannot be resumed; plan again" }
+                }
+                if parts[1] == "1" {
+                    return Result.Err { error: "this journal does not say which trees it was planned for, so it cannot be resumed; plan again" }
+                }
+                if parts[1] != "3" { return Result.Err { error: "unknown journal version" } }
             },
             "src" => {
                 let two: Vec<str> = std.text.splitn(l, " ", 2)

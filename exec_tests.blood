@@ -242,6 +242,27 @@ test "gate: a resume that forgets the record is caught" {
     verify.breaks("resume_forgets", p.clone(), kind: Option.Some(verify.FailureKind.Custom("applied_without_record"))).assert_caught()
 }
 
+/// The snapshot executor applies the same rule the disk executor does: a delete runs only against
+/// the destination the plan was made from, so an entry that appeared since is never taken with it.
+test "a delete is refused when the destination changed since the plan" {
+    let src: Vec<hifz.plan.Entry> = []
+    let snap: Vec<hifz.plan.Entry> = [d("dir")]
+    let live: Vec<hifz.plan.Entry> = [d("dir"), f("dir/late.txt", 4u64, 9i64)]
+    let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+    let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "dir", op: hifz.plan.Op.Delete, reason: "only at the destination" }]
+    let run: hifz.exec.Run = hifz.exec.apply(src, snap, live, rules, plan, 10u64)
+    assert hifz.exec.count(run, hifz.exec.Outcome.Refused) == 1u64
+    assert hifz.exec.count(run, hifz.exec.Outcome.Done) == 0u64
+    // Nothing went: the directory and the file that appeared are both still in the tree the run
+    // hands back.
+    assert present("dir", run.dst)
+    assert present("dir/late.txt", run.dst)
+    // And with the destination unchanged, the same line runs.
+    let quiet: hifz.exec.Run = hifz.exec.apply(src, snap, snap, rules, plan, 10u64)
+    assert hifz.exec.count(quiet, hifz.exec.Outcome.Done) == 1u64
+    assert !present("dir", quiet.dst)
+}
+
 fn d(path: str) -> hifz.plan.Entry {
     hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 }
 }

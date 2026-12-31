@@ -249,9 +249,9 @@ fn delete_one(
         .Some(e) => {
             if e.count != found.count || e.digest != found.digest {
                 if e.count != found.count {
-                    return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: ${e.count} entries were recorded for this line, ${found.count} are there now; nothing was deleted" }
+                    return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: ${hifz.plan.entry_phrase(e.count)} recorded for this line, ${hifz.plan.entry_phrase(found.count)} there now; nothing was deleted" }
                 }
-                return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: the same number of entries but not the ones the plan recorded; nothing was deleted" }
+                return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: ${hifz.plan.entry_phrase(found.count)} there, but not the ones the plan recorded; nothing was deleted" }
             }
         },
         .None => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the plan does not say what this line expects to find; nothing was deleted" },

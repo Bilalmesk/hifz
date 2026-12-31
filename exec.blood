@@ -57,18 +57,34 @@ fn upsert(entries: [hifz.plan.Entry], e: hifz.plan.Entry) -> Vec<hifz.plan.Entry
     out
 }
 
-/// How many live entries under `dir` the snapshot the plan was made from did not have.
-fn appeared(dir: str, snap: [hifz.plan.Entry], live: [hifz.plan.Entry]) -> u64 {
-    let n: u64 = 0
-    for i in 0..live.len() {
-        if live[i].path != dir && hifz.plan.within(live[i].path, dir) {
-            match (hifz.plan.kind_in(live[i].path, snap)) {
-                .Some(_k) => (),
-                .None => n += 1,
-            }
+/// `dir` and everything under it in `entries`, names in sorted order.
+fn subtree_names(dir: str, entries: [hifz.plan.Entry]) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if hifz.plan.within(entries[i].path, dir) {
+            names.push(entries[i].path.clone())
         }
     }
-    n
+    names.sort()
+    names
+}
+
+/// The live tree under `dir` holds exactly the entries the snapshot did.
+fn same_subtree(dir: str, snap: [hifz.plan.Entry], live: [hifz.plan.Entry]) -> bool {
+    let a: Vec<str> = subtree_names(dir, snap)
+    let b: Vec<str> = subtree_names(dir, live)
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Why a delete line may not run: the destination is not the one the plan was made from.
+fn changed_note(dir: str, snap: [hifz.plan.Entry], live: [hifz.plan.Entry]) -> str {
+    let a: u64 = subtree_names(dir, snap).len()
+    let b: u64 = subtree_names(dir, live).len()
+    "the destination changed since the plan: ${hifz.plan.entry_phrase(a)} recorded for this line, ${hifz.plan.entry_phrase(b)} there now; nothing was deleted"
 }
 
 /// How many live entries under `dir` a delete would remove.
@@ -172,15 +188,21 @@ pub fn resume(
                     .None => match (hifz.plan.protected_below(path, src, cur, rules)) {
                         .Some(child) => steps.push(Step { path: path.clone(), op, outcome: Outcome.Refused, note: "holds ${child}, which the live tree protects" }),
                         .None => {
-                            let extra: u64 = appeared(path, snap, cur)
-                            let gone: u64 = under(path, cur)
-                            cur = without(path, cur)
-                            let note: str = if extra > 0u64 {
-                                "deleted, with ${gone} entries under it, ${extra} of which were not in the plan's snapshot"
+                            // The same rule the disk executor applies: a delete runs only against
+                            // the destination the plan was made from. An entry that appeared since
+                            // is an entry no plan authorised, so the line is refused whole.
+                            if !same_subtree(path, snap, cur) {
+                                steps.push(Step { path: path.clone(), op, outcome: Outcome.Refused, note: changed_note(path, snap, cur) })
                             } else {
-                                "deleted"
+                                let gone: u64 = under(path, cur)
+                                cur = without(path, cur)
+                                let note: str = if gone > 1u64 {
+                                    "deleted ${hifz.plan.entry_phrase(gone)}, one at a time"
+                                } else {
+                                    "deleted"
+                                }
+                                steps.push(Step { path: path.clone(), op, outcome: Outcome.Done, note })
                             }
-                            steps.push(Step { path: path.clone(), op, outcome: Outcome.Done, note })
                         },
                     },
                 },

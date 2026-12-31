@@ -242,7 +242,7 @@ test "an entry that appears inside a planned delete stops the whole line"{ provi
     assert there("${dst}/dir")
     assert there("${dst}/dir/surprise.txt")
     let text: str = std.sys.Fs.read_text(journal_path)?
-    assert std.text.contains(text, "1 entries were recorded for this line, 2 are there now")
+    assert std.text.contains(text, "1 entry recorded for this line, 2 entries there now")
     }
 }
 

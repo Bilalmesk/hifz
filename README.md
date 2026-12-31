@@ -54,9 +54,12 @@ it, because deleting a directory deletes everything under it. A path the plan de
 its contents get none.
 
 For a delete the plan records what it expects to find - how many entries under that path, and a
-digest of their names - and the executor refuses the whole line when the live tree disagrees, so the
+digest of their names - and both executors refuse the whole line when the live tree disagrees, so the
 set of entries removed is always a subset of what the plan recorded. That holds for a resumed run too,
-because the expectation is in the record rather than in memory.
+because the expectation is in the record rather than in memory. The snapshot executor compares the
+live subtree against the destination snapshot it was handed; the disk executor compares it against the
+record, which is the same set said the same way. A refusal reads, for example: `the destination
+changed since the plan: 1 entry recorded for this line, 2 entries there now; nothing was deleted`.
 
 The executor's guard is one rule: **a delete is refused when the live destination disagrees with the
 plan**, meaning the path or anything under it is protected in the live tree at the moment of the
@@ -192,7 +195,9 @@ out 0 done deleted 2 entries, one at a time
   path with a space in it is fine; a path with a newline in it is refused at the point the journal is
   written, because it cannot be represented on one line.
 - **Version 3.** A version 2 journal does not say what a delete expects to find, so it cannot
-  authorise one: it is refused at parse, the way version 1 already was, and the run is planned again.
+  authorise one: it is refused at parse with the reason and what to do about it - "this journal
+  predates the expectation record, so it cannot be resumed; plan again". A version 1 journal says the
+  same about the trees it was planned for.
 - **A damaged journal is refused, not repaired.** A file whose last line is unfinished, whose header
   is wrong or missing, whose lines are out of order, or which names an action this program does not
   write comes back as one error line and exit 1. A half-written record is not a record.

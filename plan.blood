@@ -35,6 +35,11 @@ pub struct Action {
     pub reason: str,
 }
 
+/// "1 entry" or "3 entries", so a message that stops a delete reads correctly at one.
+pub fn entry_phrase(n: u64) -> str {
+    if n == 1u64 { "${n} entry" } else { "${n} entries" }
+}
+
 /// `dir` joined with `name`, without a leading separator at the root.
 pub fn join(dir: str, name: str) -> str {
     if dir.len() == 0 { name.clone() } else { "${dir}/${name}" }

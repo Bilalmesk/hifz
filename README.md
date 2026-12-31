@@ -19,6 +19,23 @@ That is the class of bug that `--exclude-if-present` had in rclone (issue #4523,
 the marker and everything beside it. Here it is a model-checked property, for the decision and for
 the run, instead of a review comment.
 
+## Where this stands
+
+- **Built.** A decision core with no I/O; a snapshot executor that can be stopped and resumed; a
+  journal on disk that names the trees and rules it was planned for; a disk executor that copies and
+  deletes for real, one line at a time, recorded before each effect.
+- **Proved.** The rule above, for the decision (39,336 states) and for the run (22,795 states,
+  depth 15), exhaustively, with five mutation gates that each assert the checker catches its own
+  mutation.
+- **Tested, not proved.** The disk path, and the journal's header check. Both are named as such in
+  "What is not proved" rather than counted as proofs.
+- **Not done.** Nothing has been run against a directory anyone cares about. No GUI, no release, no
+  tag, no install script.
+- **Next, in order.** Reports from the two people running the proof on Windows (issue #1); the first
+  real run, which waits on Bilal and is described below; then the known limits in "What is not
+  proved", of which the guard-to-syscall window and the whole-journal rewrite are the two that
+  matter most.
+
 ## The rule, precisely
 
 A path is protected when either:

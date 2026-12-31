@@ -132,6 +132,19 @@ pub fn apply(
     Done { steps, stopped }
 }
 
+/// Give a freshly copied file the source's modification time.
+fn stamp(path: str, ns: i64) -> () needs { std.sys.Fs } {
+    if ns <= 0 { return () }
+    let when: std.sys.FileTime = std.sys.FileTime.At { value: std.time.Timestamp { ns } }
+    let ok: bool = true
+    try {
+        std.sys.Fs.set_times(path, when, when)?
+    } catch {
+        std.sys.IoError { .. } => ok = false,
+    }
+    let _ = ok
+}
+
 /// Copy the source entry at `rel` to the destination.
 fn copy_one(
     src: [hifz.plan.Entry],
@@ -165,9 +178,14 @@ fn copy_one(
     } else {
         let tmp: str = "${to}.hifz-tmp"
         try {
-            let bytes: Vec<u8> = std.sys.Fs.read(from)?
-            std.sys.Fs.write(tmp, bytes)?
+            // Copy to a temporary name, preserving mode and times from the source, then rename it
+            // into place: the destination either has the whole file or the old one, never half.
+            let opts: std.sys.CopyOptions = std.sys.CopyOptions { overwrite: std.sys.CopyOverwrite.Replace, mode: std.sys.CopyMode.Preserve }
+            let _n: u64 = std.sys.Fs.copy_file_with(from, tmp, opts)?
             std.sys.Fs.rename(tmp, to)?
+            // Copying does not carry the modification time, so a second plan would see every copied
+            // file as changed and copy it again. Set it from the source, after the rename.
+            stamp(to, hifz.plan.mtime_in(rel, src))
         } catch {
             std.sys.IoError { .. } => ok = false,
         }

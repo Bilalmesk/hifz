@@ -78,12 +78,16 @@ test "a copy lands, is recorded, and running it again changes nothing"{ provide 
     // The intent line is transient: it is written before the effect and replaced by the outcome
     // once the effect has happened, so a finished journal has none left.
     assert !std.text.contains(text, "intent 0")
-    // A second run copies again: the copy does not carry the source's modification time, so the
-    // plan sees a changed file every time. Nothing is lost and nothing is deleted; the re-copy is
-    // the known cost of not calling utimens, and the README says so.
-    // Whether the second run copies again depends on whether the copy landed in the same
-    // nanosecond as the source write, so the assertion is about safety, not about the count.
+    // A second plan must be empty. The copy carries the source's modification time, so a sync
+    // that has already run sees nothing to do - if this ever fails, the copy has stopped carrying
+    // the time and every file gets copied again on every run.
+    let src2: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src)?
+    let dst2: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst)?
+    let second: Vec<hifz.plan.Action> = hifz.plan.plan(src2, dst2, no_rules())
+    assert hifz.plan.count(second, hifz.plan.Op.Copy) == 0u64
+    assert hifz.plan.count(second, hifz.plan.Op.Delete) == 0u64
     let again: hifz.disk.Done = run(root, no_rules(), 100u64)?
+    assert hifz.disk.count(again, hifz.exec.Outcome.Done) == 0u64
     assert hifz.disk.count(again, hifz.exec.Outcome.Refused) == 0u64
     assert there("${dst}/a.txt")
     }

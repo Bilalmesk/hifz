@@ -182,6 +182,10 @@ the model above.
   the same path) is refused, so a tree cannot be synced into itself.
 - **Stops and resumes on disk.** `--apply --limit N` stops after N effects; `--resume P --apply`
   picks up at the next undecided line, and a dangling intent is re-run.
+- **A copy carries the source's modification time.** Set from the source after the rename, so a
+  second plan over the same trees is empty and a sync that has already run does nothing. The first
+  version did not do this, and every file was copied again on every run; the test that runs the plan
+  twice and requires no copies the second time is there to catch it coming back.
 
 Measured on scratch trees the tests create and destroy, not on anyone's files:
 
@@ -200,6 +204,21 @@ recorded 5 of 5 lines: 1 done, 0 refused, 4 skipped; ran to the end
 `junk/` is gone from the destination; `photos/` and everything in it is untouched, because the
 marker protects it. Without `--apply` the same command prints the same plan and changes nothing.
 
+## The first real run
+
+Nothing here has touched a directory anyone cares about. Every measurement above is a scratch tree
+the tests built and destroyed. When this is pointed at real files, the first run should be:
+
+1. **A copy of one folder he can throw away**, not the folder itself and not its only copy.
+2. **The plan first, with no `--apply`.** It prints what would be copied, deleted and kept, and
+   changes nothing. Read it.
+3. **`--apply` only after that**, on the copy, and the source left alone.
+4. If anything looks wrong, delete the copy. Nothing has been lost, because nothing was written to
+   the original.
+
+The reason to be careful is not that the rule is unproved. It is that the disk path is tested, not
+proved, and the tests were written by the same person as the executor.
+
 ## What is not proved
 
 - **The disk, beyond what is tested.** The disk executor is tested on scratch trees, not proved. What
@@ -207,15 +226,11 @@ marker protects it. Without `--apply` the same command prints the same plan and 
   (record, then act); what is tested is the disk path, including a run stopped after one effect and
   resumed, a dangling intent, a marker appearing between plan and apply, and a copy onto the wrong
   kind. There is no `fsync` of file data and no durability proof for the rename.
-- **Modification times are not preserved.** A copy does not carry the source's mtime, so the next
-  plan sees every copied file as changed and copies it again. Nothing is lost, but a second run is
-  not free. `utimens` is the fix and is not wired yet.
 - **The guard and the syscall are not one step.** The destination is checked, then the effect runs;
   something can appear in that window. It is narrow, and a protected entry that appears before the
   check is caught, but the window exists.
 - **The journal is rewritten whole for every line**, which is O(n²) writes and fine for a slice, not
-  for a million files. A copy reads the whole file into memory, so a very large file is a very large
-  allocation.
+  for a million files. A copy is streamed, so file size is not the limit; the journal is.
 - **Not arbitrary trees.** The core model covers four paths, the executor model three, one marker
   name, two levels of nesting and three rule sets each. A fifth path is outside both.
 - **The executor model allows any order; the executor applies in plan order.** So the proof covers

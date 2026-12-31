@@ -22,9 +22,9 @@ the run, instead of a review comment.
 ## Where this stands
 
 - **Built.** A decision core with no I/O; a snapshot executor that can be stopped and resumed; a
-  journal on disk that names the trees and rules it was planned for and is appended rather than
-  rewritten; a disk executor that copies and deletes for real, one line at a time, recorded before
-  each effect.
+  journal on disk that names the trees and rules it was planned for, carries what each delete expects
+  to find, and is appended rather than rewritten; a disk executor that copies and deletes for real,
+  one line at a time, recorded before each effect.
 - **Proved.** The rule above, for the decision (39,336 states) and for the run (22,795 states,
   depth 15), exhaustively, with five mutation gates that each assert the checker catches its own
   mutation.
@@ -52,6 +52,11 @@ directory.
 The plan may emit `delete` only for a path that is unprotected **and** has no protected entry below
 it, because deleting a directory deletes everything under it. A path the plan deletes gets one line;
 its contents get none.
+
+For a delete the plan records what it expects to find - how many entries under that path, and a
+digest of their names - and the executor refuses the whole line when the live tree disagrees, so the
+set of entries removed is always a subset of what the plan recorded. That holds for a resumed run too,
+because the expectation is in the record rather than in memory.
 
 The executor's guard is one rule: **a delete is refused when the live destination disagrees with the
 plan**, meaning the path or anything under it is protected in the live tree at the moment of the
@@ -162,15 +167,21 @@ guard exists for.
 `journal.blood` is the record on disk, and it is deliberately dumb text:
 
 ```
-hifz-journal 2
+hifz-journal 3
 src /home/me/photos
 dst /mnt/backup/photos
 rule ifpresent .nobackup
-line 0 delete junk
+line 0 delete 2 007fd25b214f6d08 junk
 line 1 skip notes
-out 0 done
+intent 0
+out 0 done deleted 2 entries, one at a time
 ```
 
+- **A delete line says what the plan expects to find.** `line 0 delete 2 007fd25b214f6d08 junk` is
+  two entries under `junk` and a digest of their names. The executor compares that against what is
+  there when the line runs and refuses the whole line when they differ, so an entry that appeared
+  after the plan is never taken with the directory. The record carries it because a resumed run has
+  no snapshot in memory: the journal is the only thing that knows what the plan saw.
 - **The header names the trees and the rules.** A journal is a plan for one source, one destination
   and one set of rules, and it says which. `--resume` refuses a journal planned for other trees, or
   under other rules, with exit 2 and nothing touched. Before this, a journal was its own authority:
@@ -180,6 +191,8 @@ out 0 done
 - **One line per action, one line per outcome**, in plan order. A path is the rest of its line, so a
   path with a space in it is fine; a path with a newline in it is refused at the point the journal is
   written, because it cannot be represented on one line.
+- **Version 3.** A version 2 journal does not say what a delete expects to find, so it cannot
+  authorise one: it is refused at parse, the way version 1 already was, and the run is planned again.
 - **A damaged journal is refused, not repaired.** A file whose last line is unfinished, whose header
   is wrong or missing, whose lines are out of order, or which names an action this program does not
   write comes back as one error line and exit 1. A half-written record is not a record.
@@ -273,13 +286,12 @@ proved, and the tests were written by the same person as the executor.
   so something can appear in that window. Deletes are narrowed as far as this design goes without it:
   nothing in the delete path is recursive, every entry is checked against the rule as it is removed
   rather than once for the subtree, and a directory is removed with `rmdir`, which only succeeds when
-  it is empty. So a directory is removed only once nothing is left in it: an entry that appears after
-  the walk of that directory and before its removal makes the removal fail instead of being carried
-  away with it, and the recursive-delete class of loss is gone. An entry that is in the walk but not
-  in the plan is a different case and is not closed: it is unprotected, the guard sees it, and it goes
-  with the directory. The record says how many entries went, and a test pins that case, so the
-  narrowing is not mistaken for a guarantee it does not give. The race itself remains: a protected file
-  that appears between the check and its own `unlink` is deleted, because those are still two steps.
+  it is empty. So a directory is removed only once nothing is left in it, and the recursive-delete
+  class of loss is gone. An entry that appears after the plan is refused before anything is removed:
+  the delete line carries what the plan expected to find, and a mismatch stops the whole line with the
+  tree untouched. The race itself remains, and it is narrower than either of those: a protected file
+  that appears between the check of that path and its own `unlink` is deleted, because those are still
+  two steps.
 - **Closing that race needs a per-platform effect layer, which is not built.** The check and the
   delete become one step with `unlinkat` relative to a nofollow directory fd. Blood does make that
   available to a program: it is not a toolchain limit, it is the package's `.Ffi` capability, which
@@ -315,9 +327,9 @@ proved, and the tests were written by the same person as the executor.
   beyond the plan, never act without a record, never forget a record.
 - **The snapshot is not in the journal.** A resumed run measures "appeared since the plan" from the
   resume point, not from the original plan.
-- **An unprotected file that appears inside a directory the plan deletes is deleted with it.** That
-  is not an exclusion violation and the record says how many such entries went, but it is data loss
-  and it is not prevented.
+- **The digest is not cryptographic.** It is FNV-1a over the sorted names, which catches a tree that
+  changed between the plan and the run, and does not stop someone who edits the journal to match the
+  tree. It is an integrity check on the plan's expectations, not a signature.
 - **The property tests are evidence, not proof.** `properties_tests.blood` runs 1,600 random worlds
   over six-path trees with a second, independently written reading of the rule. A guard test asserts
   the trials actually contain protected destination entries, so they are not vacuous.
@@ -356,7 +368,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 40 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 42 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

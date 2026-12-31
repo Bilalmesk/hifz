@@ -300,7 +300,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         let wrote: bool = true
         try {
-            write_atomic(journal_path, hifz.journal.write_plan(acts, src, dst, rules))?
+            write_atomic(journal_path, hifz.journal.write_plan(acts, src, dst, rules, dst_entries))?
         } catch {
             std.sys.IoError { .. } => wrote = false,
         }
@@ -311,7 +311,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
     let out: str = ""
     if apply_mode {
-        let done: hifz.disk.Done = match (disk_run(src, dst, rules, journal_path, hifz.journal.of_plan(acts, src, dst, rules), limit)) {
+        let done: hifz.disk.Done = match (disk_run(src, dst, rules, journal_path, hifz.journal.of_plan(acts, src, dst, rules, dst_entries), limit)) {
             .Some(d) => d,
             .None => {
                 std.sys.Stdio.eprintln("hifz: the run could not be done on disk")

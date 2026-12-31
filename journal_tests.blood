@@ -14,6 +14,11 @@ fn f(path: str, size: u64, mtime: i64) -> hifz.plan.Entry {
     hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.File, size, mtime }
 }
 
+fn no_entries() -> Vec<hifz.plan.Entry> {
+    let out: Vec<hifz.plan.Entry> = []
+    out
+}
+
 fn no_rules() -> hifz.plan.Rules {
     hifz.plan.Rules { exclude_if_present: [], exclude: [] }
 }
@@ -51,7 +56,7 @@ test "a journal reads back as the plan it was written from" {
     let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64)]
     let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4u64, 9i64), f("junk.bin", 2u64, 2i64)]
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, markers())
-    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", markers())
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", markers(), no_entries())
     let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(why) => {
@@ -71,7 +76,7 @@ test "a journal reads back as the plan it was written from" {
 
 test "outcomes are recorded and read back in order" {
     let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" }]
-    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules())
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules(), no_entries())
     let _j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {
@@ -101,7 +106,7 @@ test "an intent stays in the record, and only an attempt with no outcome is dang
         hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" },
         hifz.plan.Action { path: "b", op: hifz.plan.Op.Skip, reason: "y" },
     ]
-    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules())
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules(), no_entries())
     let first: str = "${text}${hifz.journal.intent_line(0u64)}${hifz.journal.out_line(0u64, hifz.exec.Outcome.Done, "deleted")}"
     let j: hifz.journal.Journal = match (hifz.journal.parse(first)) {
         Result.Ok(v) => v,
@@ -127,6 +132,43 @@ test "an intent stays in the record, and only an attempt with no outcome is dang
     assert mid.intent is .Some(1u64)
 }
 
+test "a delete line carries what the plan expects to find, and reads back" {
+    let snapshot: Vec<hifz.plan.Entry> = [
+        hifz.plan.Entry { path: "junk", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
+        hifz.plan.Entry { path: "junk/a.bin", kind: hifz.plan.Kind.File, size: 3u64, mtime: 1i64 },
+    ]
+    let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "junk", op: hifz.plan.Op.Delete, reason: "only at the destination" }]
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules(), snapshot)
+    assert std.text.starts_with(text, "hifz-journal 3")
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    let e: hifz.journal.Expect = match (j.lines[0].expect) {
+        .Some(x) => x,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert e.count == 2u64
+    // The same set digests the same whatever order it is walked in, and a different set does not.
+    let same: Vec<hifz.plan.Entry> = [
+        hifz.plan.Entry { path: "junk/a.bin", kind: hifz.plan.Kind.File, size: 3u64, mtime: 1i64 },
+        hifz.plan.Entry { path: "junk", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
+    ]
+    assert hifz.journal.expect_of("junk", same).digest == e.digest
+    let other: Vec<hifz.plan.Entry> = [
+        hifz.plan.Entry { path: "junk", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
+        hifz.plan.Entry { path: "junk/b.bin", kind: hifz.plan.Kind.File, size: 3u64, mtime: 1i64 },
+    ]
+    assert hifz.journal.expect_of("junk", other).digest != e.digest
+}
+
 test "a journal that ends mid-line is refused, not guessed at" {
     match (hifz.journal.parse("hifz-journal 1\nline 0 delete junk")) {
         Result.Ok(_j) => assert false,
@@ -139,11 +181,17 @@ test "a file this program did not write is refused" {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "the journal has a line this program did not write",
     }
-    match (hifz.journal.parse("line 0 delete a\nhifz-journal 1\n")) {
+    match (hifz.journal.parse("line 0 skip a\nhifz-journal 3\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "the header is not the first line",
     }
-    match (hifz.journal.parse("hifz-journal 3\n")) {
+    match (hifz.journal.parse("hifz-journal 4\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "unknown journal version",
+    }
+    // A version 2 journal does not carry what a delete line expects to find, so it cannot authorise
+    // a delete: it is refused at parse the way version 1 is.
+    match (hifz.journal.parse("hifz-journal 2\nsrc /a\ndst /b\nline 0 delete junk\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "unknown journal version",
     }
@@ -152,11 +200,11 @@ test "a file this program did not write is refused" {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "unknown journal version",
     }
-    match (hifz.journal.parse("hifz-journal 2\nsrc /a\nline 0 delete junk\n")) {
+    match (hifz.journal.parse("hifz-journal 3\nsrc /a\nline 0 skip junk\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "the journal does not say which trees it was planned for",
     }
-    match (hifz.journal.parse("hifz-journal 2\nsrc /a\ndst /b\nout 0 done\n")) {
+    match (hifz.journal.parse("hifz-journal 3\nsrc /a\ndst /b\nout 0 done\n")) {
         Result.Ok(_j) => assert false,
         Result.Err(why) => assert why == "an outcome names a line the journal does not have",
     }
@@ -226,7 +274,7 @@ test "a journal names its trees and rules, and a mismatch is refused" {
     let dst: Vec<hifz.plan.Entry> = [f("junk.bin", 2u64, 2i64)]
     let rules: hifz.plan.Rules = markers()
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, rules)
-    let text: str = hifz.journal.write_plan(plan, "/home/me/photos", "/mnt/backup", rules)
+    let text: str = hifz.journal.write_plan(plan, "/home/me/photos", "/mnt/backup", rules, no_entries())
     let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(why) => {
@@ -275,7 +323,7 @@ test "a resume against another destination is refused and touches nothing"{ prov
     let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
     assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
     let journal_path: str = "${root}/journal.txt"
-    std.sys.Fs.write(journal_path, hifz.journal.bytes_of(hifz.journal.write_plan(plan, src, dst, rules)))?
+    std.sys.Fs.write(journal_path, hifz.journal.bytes_of(hifz.journal.write_plan(plan, src, dst, rules, no_entries())))?
     let j: hifz.journal.Journal = match (hifz.journal.parse(std.sys.Fs.read_text(journal_path)?)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {

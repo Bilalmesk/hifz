@@ -127,7 +127,7 @@ pub fn apply(
             .None => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination could not be read" },
             .Some(tree) => match (op) {
                 hifz.plan.Op.Copy => copy_one(src, tree, src_root, dst_root, rel),
-                hifz.plan.Op.Delete => delete_one(src, tree, dst_root, rel, rules),
+                hifz.plan.Op.Delete => delete_one(src, tree, dst_root, rel, rules, j.lines[i].expect),
                 _ => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Skipped, note: "no action" },
             },
         }
@@ -228,6 +228,7 @@ fn delete_one(
     dst_root: str,
     rel: str,
     rules: hifz.plan.Rules,
+    expected: Option<hifz.journal.Expect>,
 ) -> hifz.exec.Step needs { std.sys.Fs } {
     let op: hifz.plan.Op = hifz.plan.Op.Delete
     match (hifz.plan.kind_in(rel, live)) {
@@ -237,6 +238,23 @@ fn delete_one(
     match (protected_in(src, live, rel, rules)) {
         .Some(why) => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "protected in the live tree: ${why}" },
         .None => (),
+    }
+    // What the plan recorded for this line against what is there now. A resumed run has no snapshot
+    // in memory, so the record is the only thing that knows what the plan saw - which is why this
+    // lives in the journal and not in the executor's arguments. A mismatch refuses the whole line
+    // before anything is removed: a line that deletes three of four entries and stops is worse than
+    // one that deletes none.
+    let found: hifz.journal.Expect = hifz.journal.expect_of(rel, live)
+    match (expected) {
+        .Some(e) => {
+            if e.count != found.count || e.digest != found.digest {
+                if e.count != found.count {
+                    return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: ${e.count} entries were recorded for this line, ${found.count} are there now; nothing was deleted" }
+                }
+                return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination changed since the plan: the same number of entries but not the ones the plan recorded; nothing was deleted" }
+            }
+        },
+        .None => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the plan does not say what this line expects to find; nothing was deleted" },
     }
     // The entries this line takes: `rel` itself and everything under it, as the guard's walk saw
     // them. They are removed from the deepest level up, so a directory is only reached once its

@@ -81,6 +81,22 @@ pub fn header_of(src: str, dst: str, rules: hifz.plan.Rules) -> str {
     out
 }
 
+/// One intent line: the record that line `seq` is about to be attempted. It is appended before the
+/// effect and left in place afterwards, so the journal carries what was attempted and what came of
+/// it.
+pub fn intent_line(seq: u64) -> str {
+    "intent ${seq}\n"
+}
+
+/// The outcome lines for the steps this journal has not recorded yet, for appending.
+pub fn new_outcomes(j: Journal, steps: [hifz.exec.Step]) -> str {
+    let out: str = ""
+    for i in j.outs.len()..steps.len() {
+        out.push(out_line(i, steps[i].outcome, steps[i].note))
+    }
+    out
+}
+
 /// One outcome line, to be appended to the journal.
 pub fn out_line(seq: u64, outcome: hifz.exec.Outcome, note: str) -> str {
     "out ${seq} ${hifz.exec.outcome_name(outcome)} ${note}\n"
@@ -218,6 +234,14 @@ pub fn parse(text: str) -> Result<Journal, str> {
     if !has_src || !has_dst {
         return Result.Err { error: "the journal does not say which trees it was planned for" }
     }
+    // An intent names the line that is next. Once its outcome is in the journal the line is decided,
+    // and the intent is history rather than a dangling one. Only an intent with no outcome after it
+    // is dangling, which is exactly the run that died between the record and the effect.
+    let dangling: bool = match (intent) {
+        .Some(s) => s == outs.len(),
+        .None => false,
+    }
+    if !dangling { intent = Option<u64>.None }
     let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: if_present, exclude: excluded }
     Result.Ok { value: Journal { src, dst, rules, lines, outs, intent } }
 }
@@ -295,32 +319,4 @@ pub fn prior_of(j: Journal) -> Vec<hifz.exec.Step> {
         })
     }
     out
-}
-
-/// The journal text with an intent line for `seq`, and the outcomes already decided.
-pub fn with_intent(j: Journal, seq: u64) -> str {
-    let out: str = "${HEADER}\n"
-    for i in 0..j.lines.len() {
-        out.push("line ${i} ${hifz.plan.op_name(j.lines[i].op)} ${j.lines[i].path}\n")
-    }
-    for i in 0..j.outs.len() {
-        out.push(out_line(j.outs[i].seq, j.outs[i].outcome, j.outs[i].note))
-    }
-    out.push("intent ${seq}\n")
-    out
-}
-
-/// The journal text with `steps` appended, one outcome line each, for the lines not yet decided.
-pub fn with_outcomes(j: Journal, steps: [hifz.exec.Step]) -> str {
-    let out: str = ""
-    for i in 0..j.lines.len() {
-        out.push("line ${i} ${hifz.plan.op_name(j.lines[i].op)} ${j.lines[i].path}\n")
-    }
-    for i in 0..j.outs.len() {
-        out.push(out_line(j.outs[i].seq, j.outs[i].outcome, j.outs[i].note))
-    }
-    for i in j.outs.len()..steps.len() {
-        out.push(out_line(i, steps[i].outcome, steps[i].note.clone()))
-    }
-    "${header_of(j.src, j.dst, j.rules)}${out}"
 }

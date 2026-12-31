@@ -6,7 +6,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 State of the work, so a fresh agent needs no summary:
 
-- Head of `main` is the truth. `blood check`, `blood test` (37 tests) and `blood lint` (0 findings)
+- Head of `main` is the truth. `blood check`, `blood test` (38 tests) and `blood lint` (0 findings)
   all pass on a fresh clone; do that before and after any change.
 - Build needs Blood 0.0.28 and Clang 16+; the README pins the version and `package.blood` carries it.
   On this machine: `export LD_LIBRARY_PATH=/workspace/hifz-build/llvm/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH`
@@ -18,5 +18,5 @@ State of the work, so a fresh agent needs no summary:
   destroy. Pointing it at a real directory needs Bilal's explicit word, and the first real run should
   be a copy he can delete, with the plan read first (README, "The first real run").
 - Next slices, in order: whatever the Windows reports in issue #1 turn up; then close the limits
-  named in the README, the guard-to-syscall window and the O(n²) journal rewrite being the two that
-  matter most. Each slice ends with check, lint, test, a commit, a push, and a fresh clone verified.
+  named in the README, the guard-to-syscall window being the one that matters most now that the
+  journal is appended rather than rewritten (done, head after 74a1c59). Each slice ends with check, lint, test, a commit, a push, and a fresh clone verified.

@@ -75,9 +75,11 @@ test "a copy lands, is recorded, and running it again changes nothing"{ provide 
     assert there("${dst}/a.txt")
     let text: str = std.sys.Fs.read_text("${root}/journal.txt")?
     assert std.text.contains(text, "out 0 done copied")
-    // The intent line is transient: it is written before the effect and replaced by the outcome
-    // once the effect has happened, so a finished journal has none left.
-    assert !std.text.contains(text, "intent 0")
+    // The intent stays in the record, followed by the outcome: the journal says what was attempted
+    // and what came of it, and it is appended rather than rewritten, so nothing written earlier is
+    // replaced.
+    assert std.text.contains(text, "intent 0")
+    assert std.text.contains(text, "out 0 done copied")
     // A second plan must be empty. The copy carries the source's modification time, so a sync
     // that has already run sees nothing to do - if this ever fails, the copy has stopped carrying
     // the time and every file gets copied again on every run.
@@ -177,7 +179,9 @@ test "a dangling intent is re-run and recorded"{ provide { std.sys.SystemFs } {
     assert !there("${dst}/gone.txt")
     let after: str = std.sys.Fs.read_text(journal_path)?
     assert std.text.contains(after, "out 0 done")
-    assert !std.text.contains(after, "intent 0")
+    // The intent is not rewritten away: the journal is appended, so it keeps the record that line 0
+    // was attempted and then what came of it.
+    assert std.text.contains(after, "intent 0")
     }
 }
 

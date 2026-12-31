@@ -155,10 +155,13 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
         hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit)
     }
     let wrote: bool = true
-    try {
-        write_atomic(path, hifz.journal.with_outcomes(j, run.steps))?
-    } catch {
-        std.sys.IoError { .. } => wrote = false,
+    if !apply_mode {
+        // The disk run appends its own outcomes as it goes. A snapshot run records them here.
+        try {
+            hifz.disk.append(path, hifz.journal.new_outcomes(j, run.steps))?
+        } catch {
+            std.sys.IoError { .. } => wrote = false,
+        }
     }
     if !wrote {
         std.sys.Stdio.eprintln("hifz: the journal at ${path} could not be written")

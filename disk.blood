@@ -17,11 +17,19 @@ pub struct Done {
     pub stopped: bool,
 }
 
-/// Rewrite the journal at `path`, through a temporary file and a rename.
-fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let tmp: str = "${path}.tmp"
-    std.sys.Fs.write(tmp, hifz.journal.bytes_of(text))?
-    std.sys.Fs.rename(tmp, path)?
+/// Append one line to the journal at `path`, in place.
+///
+/// The journal is appended, not rewritten. The plan is written once, before the run, and every
+/// intent and outcome is added at the end of the file, so a run of n lines writes O(n) bytes instead
+/// of the O(n^2) a whole-file rewrite per line costs. What that trades away: a crash in the middle of
+/// an append can leave a torn last line, and the reader refuses a journal that ends mid-line, so the
+/// recovery from that crash is a fresh plan rather than a resume.
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = std.sys.Fs.stat(path)?.len
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    let written: std.Result<u64, std.sys.IoError> = try std.sys.write_at_non_append_fd(fd, at, hifz.journal.bytes_of(text))
+    std.sys.Fs.close_quiet(move fd)
+    let _n: u64 = written?
 }
 
 /// Every entry under `root`, as paths relative to it.
@@ -113,7 +121,7 @@ pub fn apply(
         let rel: str = plan[i].path
         let op: hifz.plan.Op = plan[i].op
         // The record first: this line is about to happen.
-        save(journal_path, hifz.journal.with_intent(j, i))?
+        append(journal_path, hifz.journal.intent_line(i))?
         let live: Option<Vec<hifz.plan.Entry>> = live_tree(dst_root)
         let step: hifz.exec.Step = match (live) {
             .None => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the destination could not be read" },
@@ -123,8 +131,9 @@ pub fn apply(
                 _ => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Skipped, note: "no action" },
             },
         }
+        let recorded: str = hifz.journal.out_line(i, step.outcome, step.note)
         steps.push(step)
-        save(journal_path, hifz.journal.with_outcomes(j, steps))?
+        append(journal_path, recorded)?
         fresh += 1u64
     } else {
         false

@@ -22,8 +22,9 @@ the run, instead of a review comment.
 ## Where this stands
 
 - **Built.** A decision core with no I/O; a snapshot executor that can be stopped and resumed; a
-  journal on disk that names the trees and rules it was planned for; a disk executor that copies and
-  deletes for real, one line at a time, recorded before each effect.
+  journal on disk that names the trees and rules it was planned for and is appended rather than
+  rewritten; a disk executor that copies and deletes for real, one line at a time, recorded before
+  each effect.
 - **Proved.** The rule above, for the decision (39,336 states) and for the run (22,795 states,
   depth 15), exhaustively, with five mutation gates that each assert the checker catches its own
   mutation.
@@ -182,8 +183,18 @@ out 0 done
 - **A damaged journal is refused, not repaired.** A file whose last line is unfinished, whose header
   is wrong or missing, whose lines are out of order, or which names an action this program does not
   write comes back as one error line and exit 1. A half-written record is not a record.
-- **Written through a temporary file and renamed**, so the journal on disk is either the old one or
-  the new one, never half of either.
+- **The plan is written once, then the record is appended.** The plan goes to disk through a
+  temporary file and a rename, so it is either the old one or the new one, never half of either; after
+  that, each intent and each outcome is appended in place, one line at a time. A run of n lines
+  therefore writes O(n) bytes rather than rewriting the whole journal twice per line, which is O(n²)
+  and was the limit that mattered most for a large tree. What that costs: a crash in the middle of an
+  append can leave a torn last line, and a journal that ends mid-line is refused, so recovering from
+  that crash means planning again rather than resuming.
+
+  Measured on this machine, one run of 300 lines under `strace`, counting every `write` and
+  `pwrite64`: the whole-file rewrite wrote 5,330,533 bytes in 602 calls; appending writes 26,978
+  bytes in the same 602 calls. The call count does not change, because there were always two records
+  per line; what changes is that each call now carries one line instead of the entire journal.
 - **Resume plans nothing.** The plan comes from the record; the trees are only read to re-check the
   guard and to see what is there now. A marker that appeared while the run was stopped still stops
   the delete on resume.
@@ -255,8 +266,11 @@ proved, and the tests were written by the same person as the executor.
 - **The guard and the syscall are not one step.** The destination is checked, then the effect runs;
   something can appear in that window. It is narrow, and a protected entry that appears before the
   check is caught, but the window exists.
-- **The journal is rewritten whole for every line**, which is O(n²) writes and fine for a slice, not
-  for a million files. A copy is streamed, so file size is not the limit; the journal is.
+- **The journal is appended, not rewritten, and that trade has a cost.** The plan is written once and
+  every intent and outcome is added at the end, so a run of n lines writes O(n) bytes instead of the
+  O(n²) the whole-file rewrite cost. What is lost is the rename per line: a crash during an append can
+  leave a torn last line, which the reader refuses, so that crash is recovered by planning again, not
+  by resuming. A copy is streamed, so file size is not the limit; the journal was.
 - **Not arbitrary trees.** The core model covers four paths, the executor model three, one marker
   name, two levels of nesting and three rule sets each. A fifth path is outside both.
 - **The executor model allows any order; the executor applies in plan order.** So the proof covers
@@ -319,7 +333,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 37 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 38 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

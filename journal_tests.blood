@@ -72,7 +72,7 @@ test "a journal reads back as the plan it was written from" {
 test "outcomes are recorded and read back in order" {
     let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" }]
     let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules())
-    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+    let _j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {
             assert false
@@ -80,7 +80,9 @@ test "outcomes are recorded and read back in order" {
         },
     }
     let steps: Vec<hifz.exec.Step> = [hifz.exec.Step { path: "a", op: hifz.plan.Op.Delete, outcome: hifz.exec.Outcome.Refused, note: "protected in the live tree" }]
-    let again: hifz.journal.Journal = match (hifz.journal.parse(hifz.journal.with_outcomes(j, steps))) {
+    // Appended the way a run appends: the intent first, then the outcome, at the end of the file.
+    let appended: str = "${text}${hifz.journal.intent_line(0u64)}${hifz.journal.out_line(0u64, steps[0].outcome, steps[0].note)}"
+    let again: hifz.journal.Journal = match (hifz.journal.parse(appended)) {
         Result.Ok(v) => v,
         Result.Err(_why) => {
             assert false
@@ -92,6 +94,37 @@ test "outcomes are recorded and read back in order" {
     assert prior.len() == 1u64
     assert prior[0].outcome == hifz.exec.Outcome.Refused
     assert prior[0].path == "a"
+}
+
+test "an intent stays in the record, and only an attempt with no outcome is dangling" {
+    let plan: Vec<hifz.plan.Action> = [
+        hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" },
+        hifz.plan.Action { path: "b", op: hifz.plan.Op.Skip, reason: "y" },
+    ]
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", no_rules())
+    let first: str = "${text}${hifz.journal.intent_line(0u64)}${hifz.journal.out_line(0u64, hifz.exec.Outcome.Done, "deleted")}"
+    let j: hifz.journal.Journal = match (hifz.journal.parse(first)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    assert j.outs.len() == 1u64
+    // Line 0 was attempted and its outcome is in the record, so its intent is history.
+    assert j.intent.is_none()
+    let mid: hifz.journal.Journal = match (hifz.journal.parse("${first}${hifz.journal.intent_line(1u64)}")) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    // Line 1 was attempted and the run died before its outcome: that is a dangling intent, and the
+    // resume re-runs exactly that line.
+    assert mid.intent is .Some(1u64)
 }
 
 test "a journal that ends mid-line is refused, not guessed at" {

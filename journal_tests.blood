@@ -1,0 +1,167 @@
+/// The journal on disk, and the resume that reads it.
+///
+/// The properties here are tests, not proofs: the proof for the run is the model in
+/// `exec_model.blood`. What these check is that the record is faithful (a journal reads back as the
+/// plan it was written from), that a damaged journal is refused instead of guessed at, and that a
+/// run stopped anywhere and resumed lands exactly where an uninterrupted run lands.
+namespace hifz.journal_tests
+
+fn d(path: str) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 }
+}
+
+fn f(path: str, size: u64, mtime: i64) -> hifz.plan.Entry {
+    hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.File, size, mtime }
+}
+
+fn no_rules() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+}
+
+fn markers() -> hifz.plan.Rules {
+    hifz.plan.Rules { exclude_if_present: [".nobackup"], exclude: [] }
+}
+
+fn has(entries: [hifz.plan.Entry], path: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].path == path { return true }
+    }
+    false
+}
+
+fn same_tree(a: [hifz.plan.Entry], b: [hifz.plan.Entry]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !has(b, a[i].path) { return false }
+    }
+    true
+}
+
+test "a journal reads back as the plan it was written from" {
+    let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64)]
+    let dst: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4u64, 9i64), f("junk.bin", 2u64, 2i64)]
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, dst, markers())
+    let text: str = hifz.journal.write_plan(plan)
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg("refused: ${why}")
+            assert false
+            return
+        },
+    }
+    assert j.lines.len() == plan.len()
+    let back: Vec<hifz.plan.Action> = hifz.journal.plan_of(j)
+    for i in 0..plan.len() {
+        assert back[i].path == plan[i].path
+        assert back[i].op == plan[i].op
+    }
+    assert j.outs.len() == 0u64
+}
+
+test "outcomes are recorded and read back in order" {
+    let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "a", op: hifz.plan.Op.Delete, reason: "x" }]
+    let text: str = hifz.journal.write_plan(plan)
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(_why) => {
+            assert false
+            return
+        },
+    }
+    let steps: Vec<hifz.exec.Step> = [hifz.exec.Step { path: "a", op: hifz.plan.Op.Delete, outcome: hifz.exec.Outcome.Refused, note: "protected in the live tree" }]
+    let again: hifz.journal.Journal = match (hifz.journal.parse(hifz.journal.with_outcomes(j, steps))) {
+        Result.Ok(v) => v,
+        Result.Err(_why) => {
+            assert false
+            return
+        },
+    }
+    assert again.outs.len() == 1u64
+    let prior: Vec<hifz.exec.Step> = hifz.journal.prior_of(again)
+    assert prior.len() == 1u64
+    assert prior[0].outcome == hifz.exec.Outcome.Refused
+    assert prior[0].path == "a"
+}
+
+test "a journal that ends mid-line is refused, not guessed at" {
+    match (hifz.journal.parse("hifz-journal 1\nline 0 delete junk")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "the journal ends mid-line",
+    }
+}
+
+test "a file this program did not write is refused" {
+    match (hifz.journal.parse("hello there\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "the journal has a line this program did not write",
+    }
+    match (hifz.journal.parse("line 0 delete a\nhifz-journal 1\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "the header is not the first line",
+    }
+    match (hifz.journal.parse("hifz-journal 2\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "unknown journal version",
+    }
+    match (hifz.journal.parse("hifz-journal 1\nout 0 done\n")) {
+        Result.Ok(_j) => assert false,
+        Result.Err(why) => assert why == "an outcome names a line the journal does not have",
+    }
+}
+
+test "a path with a newline cannot be journalled" {
+    assert hifz.journal.journalable("photos/a.jpg")
+    assert !hifz.journal.journalable("photos/a\nb.jpg")
+}
+
+/// Stopping anywhere and resuming must land where one uninterrupted run lands, for every stop
+/// point. This is the property a journal exists for.
+test "a run stopped anywhere and resumed lands where one run lands" {
+    let src: Vec<hifz.plan.Entry> = [d("photos"), f("photos/.nobackup", 0u64, 1i64), f("new.txt", 1u64, 1i64)]
+    let live: Vec<hifz.plan.Entry> = [d("photos"), f("photos/c.jpg", 4u64, 9i64), f("junk.bin", 2u64, 2i64), f("new.txt", 1u64, 1i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, live, rules)
+    let whole: hifz.exec.Run = hifz.exec.apply(src, live, live, rules, plan, 100u64)
+    assert !whole.stopped
+    for k in 0..=plan.len() {
+        let first: hifz.exec.Run = hifz.exec.apply(src, live, live, rules, plan, k)
+        // The disk a resume reads has the earlier run's effects on it, so the live tree it is
+        // handed is the one the first run left.
+        let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64)
+        assert rest.steps.len() == plan.len()
+        assert !rest.stopped
+        assert same_tree(rest.dst, whole.dst)
+    }
+}
+
+/// The record survives the stop: what the first run decided is what the second run keeps.
+test "a resume keeps the earlier decisions" {
+    let src: Vec<hifz.plan.Entry> = []
+    let live: Vec<hifz.plan.Entry> = [f("a.txt", 1u64, 1i64), f("b.txt", 1u64, 1i64), f("c.txt", 1u64, 1i64)]
+    let rules: hifz.plan.Rules = no_rules()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, live, rules)
+    let first: hifz.exec.Run = hifz.exec.apply(src, live, live, rules, plan, 1u64)
+    assert first.stopped
+    assert first.steps.len() == 1u64
+    let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64)
+    assert rest.steps.len() == 3u64
+    assert rest.steps[0].path == first.steps[0].path
+    assert rest.dst.len() == 0u64
+}
+
+/// A marker that appears while the run is stopped still stops the delete on resume.
+test "a resume re-checks the live tree" {
+    let src: Vec<hifz.plan.Entry> = [d("photos")]
+    let snap: Vec<hifz.plan.Entry> = [d("photos"), f("photos/old.txt", 1u64, 1i64)]
+    let rules: hifz.plan.Rules = markers()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src, snap, rules)
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let first: hifz.exec.Run = hifz.exec.apply(src, snap, snap, rules, plan, 0u64)
+    assert first.stopped
+    assert first.steps.len() == 0u64
+    let moved: Vec<hifz.plan.Entry> = [d("photos"), f("photos/old.txt", 1u64, 1i64), f("photos/.nobackup", 0u64, 9i64)]
+    let rest: hifz.exec.Run = hifz.exec.resume(src, snap, moved, rules, plan, first.steps, 100u64)
+    assert hifz.exec.count(rest, hifz.exec.Outcome.Refused) == 1u64
+    assert has(rest.dst, "photos/.nobackup")
+}

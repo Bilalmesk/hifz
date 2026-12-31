@@ -108,13 +108,40 @@ pub fn apply(
     plan: [hifz.plan.Action],
     limit: u64,
 ) -> Run {
+    let none: Vec<Step> = []
+    resume(src, snap, live, rules, plan, none, limit)
+}
+
+/// Continue a run that stopped, from the record of what it already decided.
+///
+/// `prior` is the prefix of plan lines the earlier run decided, in order; those lines are not
+/// touched again. Everything else is applied under the same guard, against the live tree as it is
+/// now, and the new steps are appended after the old ones.
+pub fn resume(
+    src: [hifz.plan.Entry],
+    snap: [hifz.plan.Entry],
+    live: [hifz.plan.Entry],
+    rules: hifz.plan.Rules,
+    plan: [hifz.plan.Action],
+    prior: [Step],
+    limit: u64,
+) -> Run {
     let steps: Vec<Step> = []
+    for i in 0..prior.len() {
+        steps.push(Step {
+            path: prior[i].path.clone(),
+            op: prior[i].op,
+            outcome: prior[i].outcome,
+            note: prior[i].note.clone(),
+        })
+    }
     let cur: Vec<hifz.plan.Entry> = []
     for i in 0..live.len() {
         cur.push(live[i].clone())
     }
-    let stopped: bool = for i in 0..plan.len() {
-        if steps.len() >= limit {
+    let fresh: u64 = 0
+    let stopped: bool = for i in prior.len()..plan.len() {
+        if fresh >= limit {
             break true
         }
         let path: str = plan[i].path
@@ -160,6 +187,7 @@ pub fn apply(
             },
             _ => steps.push(Step { path: path.clone(), op, outcome: Outcome.Skipped, note: reason.clone() }),
         }
+        fresh += 1u64
     } else {
         false
     }

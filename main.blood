@@ -1,10 +1,12 @@
-/// hifz: print the sync plan for a real pair of directories, and write nothing.
+/// hifz: print the sync plan for a real pair of directories, write the journal, resume a run, and
+/// never touch the trees themselves.
 ///
-/// The decision core lives in `hifz.plan` and takes no I/O. This file only reads the two trees,
-/// hands the snapshots to the core, and prints the result.
+/// The decision core lives in `hifz.plan`, the executor in `hifz.exec`, the record in `hifz.journal`.
+/// This file reads directories, calls those, and prints. The only file it writes is the journal, at
+/// a path you name.
 namespace hifz
 
-const USAGE: str = "usage: hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]... [--simulate [--limit N]]\n\nReads both directories and prints the plan. Nothing is copied, deleted or modified.\n\n  --simulate   apply the plan to a snapshot and print the record; the disk is not touched\n  --limit N    with --simulate, stop after N lines (models a run cut short)\n"
+const USAGE: str = "usage: hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]...\n              [--simulate [--limit N]] [--journal PATH] [--resume PATH]\n\nReads both directories and prints the plan. The trees are never modified.\n\n  --simulate   apply the plan to a snapshot and print the record; the trees are not touched\n  --limit N    with --simulate or --resume, stop after N lines (models a run cut short)\n  --journal P  write the plan to P before anything is attempted\n  --resume P   continue the run recorded in P, without planning again\n"
 
 /// Append spaces to `s` until it is `n` bytes long.
 fn pad(s: str, n: u64) -> str {
@@ -36,6 +38,14 @@ fn walk(root: str, prefix: str, mut out: Vec<hifz.plan.Entry>) needs { std.sys.F
     }
 }
 
+/// Write `text` to `path` through a temporary file, so the file is either the old one or the new
+/// one and never half of either.
+fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp: str = "${path}.tmp"
+    std.sys.Fs.write(tmp, hifz.journal.bytes_of(text))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
 /// One line of the plan as it prints.
 fn line(a: hifz.plan.Action) -> str {
     "${pad(hifz.plan.op_name(a.op), 7)}${a.path}  (${a.reason})\n"
@@ -50,12 +60,12 @@ fn render(acts: [hifz.plan.Action]) -> str {
     out
 }
 
-/// One line of the executor's record.
+/// One line of the executor's record as it prints.
 fn step_line(st: hifz.exec.Step) -> str {
     "${pad(hifz.exec.outcome_name(st.outcome), 7)}${pad(hifz.plan.op_name(st.op), 7)}${st.path}  (${st.note})\n"
 }
 
-/// The whole record.
+/// The whole record as it prints.
 fn render_run(run: hifz.exec.Run) -> str {
     let out: str = ""
     for i in 0..run.steps.len() {
@@ -64,7 +74,18 @@ fn render_run(run: hifz.exec.Run) -> str {
     out
 }
 
-/// The summary line.
+/// The summary line for a run.
+fn run_summary(run: hifz.exec.Run, total: u64) -> str {
+    let out: str = "recorded ${run.steps.len()} of ${total} lines: ${hifz.exec.count(run, hifz.exec.Outcome.Done)} done, ${hifz.exec.count(run, hifz.exec.Outcome.Refused)} refused, ${hifz.exec.count(run, hifz.exec.Outcome.Skipped)} skipped"
+    if run.stopped {
+        out.push("; stopped early\n")
+    } else {
+        out.push("; ran to the end\n")
+    }
+    out
+}
+
+/// The summary line for a plan.
 fn summary(acts: [hifz.plan.Action]) -> str {
     "copy ${hifz.plan.count(acts, hifz.plan.Op.Copy)}, skip ${hifz.plan.count(acts, hifz.plan.Op.Skip)}, delete ${hifz.plan.count(acts, hifz.plan.Op.Delete)}, keep ${hifz.plan.count(acts, hifz.plan.Op.Keep)}\n"
 }
@@ -85,6 +106,65 @@ fn rules_line(rules: hifz.plan.Rules) -> str {
     out
 }
 
+/// Continue the run recorded in `path`. The plan comes from the record, not from the trees.
+fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = ""
+    let read_ok: bool = true
+    try {
+        text = std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => read_ok = false,
+        std.Malformed { .. } => read_ok = false,
+    }
+    if !read_ok {
+        std.sys.Stdio.eprintln("hifz: cannot read the journal at ${path}")
+        return 1u8
+    }
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            std.sys.Stdio.eprintln("hifz: ${why}")
+            return 1u8
+        },
+    }
+    let acts: Vec<hifz.plan.Action> = hifz.journal.plan_of(j)
+    let prior: Vec<hifz.exec.Step> = hifz.journal.prior_of(j)
+    let src_entries: Vec<hifz.plan.Entry> = []
+    let live: Vec<hifz.plan.Entry> = []
+    let failed: bool = false
+    try {
+        walk(src, "", mut src_entries)?
+        walk(dst, "", mut live)?
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("hifz: cannot read ${p}")
+            failed = true
+        },
+    }
+    if failed { return 1u8 }
+    let run: hifz.exec.Run = hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit)
+    let wrote: bool = true
+    try {
+        write_atomic(path, hifz.journal.with_outcomes(j, run.steps))?
+    } catch {
+        std.sys.IoError { .. } => wrote = false,
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("hifz: the journal at ${path} could not be written")
+        return 1u8
+    }
+    let out: str = "run ${src} -> ${dst} (resumed from ${path}; the trees are not touched)\n"
+    out.push("${rules_line(rules)}\n")
+    out.push(render_run(run))
+    out.push(run_summary(run, acts.len()))
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args: Vec<str> = std.os.args()
     let src: str = ""
@@ -93,6 +173,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let excludes: Vec<str> = []
     let simulate: bool = false
     let limit: u64 = 18446744073709551615u64
+    let journal_path: str = ""
+    let resume_path: str = ""
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i]
@@ -105,6 +187,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 excludes.push(args[i + 1u64].clone())
             } else {
                 markers.push(args[i + 1u64].clone())
+            }
+            i += 2u64
+        } else if a == "--journal" || a == "--resume" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("hifz: ${a} needs a path\n${USAGE}")
+                return 2u8
+            }
+            if a == "--journal" {
+                journal_path = args[i + 1u64].clone()
+            } else {
+                resume_path = args[i + 1u64].clone()
             }
             i += 2u64
         } else if a == "--simulate" {
@@ -149,6 +242,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 2u8
     }
     let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: markers, exclude: excludes }
+    if resume_path.len() > 0u64 {
+        return resume_from(resume_path, src, dst, rules, limit)
+    }
     let src_entries: Vec<hifz.plan.Entry> = []
     let dst_entries: Vec<hifz.plan.Entry> = []
     let failed: bool = false
@@ -163,6 +259,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
     if failed { return 1u8 }
     let acts: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
+    if journal_path.len() > 0u64 {
+        for k in 0..acts.len() {
+            if !hifz.journal.journalable(acts[k].path) {
+                std.sys.Stdio.eprintln("hifz: ${acts[k].path} cannot be written on one journal line")
+                return 2u8
+            }
+        }
+        let wrote: bool = true
+        try {
+            write_atomic(journal_path, hifz.journal.write_plan(acts))?
+        } catch {
+            std.sys.IoError { .. } => wrote = false,
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("hifz: the journal at ${journal_path} could not be written")
+            return 1u8
+        }
+    }
     let out: str = ""
     if simulate {
         // Read the destination again before applying: the plan is only valid for the snapshot it
@@ -179,20 +293,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             return 1u8
         }
         let run: hifz.exec.Run = hifz.exec.apply(src_entries, dst_entries, live, rules, acts, limit)
-        out.push("run ${src} -> ${dst} (snapshot; the disk is not touched)\n")
+        out.push("run ${src} -> ${dst} (snapshot; the trees are not touched)\n")
         out.push("${rules_line(rules)}\n")
         out.push(render_run(run))
-        out.push("recorded ${run.steps.len()} of ${acts.len()} lines: ${hifz.exec.count(run, hifz.exec.Outcome.Done)} done, ${hifz.exec.count(run, hifz.exec.Outcome.Refused)} refused, ${hifz.exec.count(run, hifz.exec.Outcome.Skipped)} skipped")
-        if run.stopped {
-            out.push("; stopped early\n")
-        } else {
-            out.push("; ran to the end\n")
-        }
+        out.push(run_summary(run, acts.len()))
     } else {
         out.push("plan ${src} -> ${dst} (nothing will be written)\n")
         out.push("${rules_line(rules)}\n")
         out.push(render(acts))
         out.push(summary(acts))
+        if journal_path.len() > 0u64 {
+            out.push("journal: ${journal_path} (${acts.len()} lines)\n")
+        }
     }
     try {
         std.sys.Stdio.write_out(out)?

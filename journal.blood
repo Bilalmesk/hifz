@@ -1,0 +1,197 @@
+/// The journal: what a run intends to do and what it did, as text, on disk.
+///
+/// The format is line oriented on purpose. One line per plan line, then one line per outcome, and a
+/// reader that refuses anything it does not recognise. A file whose last line is unfinished is
+/// refused rather than guessed at: a half-written record is not a record.
+///
+///     hifz-journal 1
+///     line 0 delete junk
+///     line 1 skip notes
+///     out 0 done
+namespace hifz.journal
+
+/// One plan line as the journal holds it.
+pub struct PlanLine {
+    pub seq: u64,
+    pub op: hifz.plan.Op,
+    pub path: str,
+}
+
+/// One outcome as the journal holds it.
+pub struct Record {
+    pub seq: u64,
+    pub outcome: hifz.exec.Outcome,
+    pub note: str,
+}
+
+/// A journal read back from disk.
+pub struct Journal {
+    pub lines: Vec<PlanLine>,
+    pub outs: Vec<Record>,
+}
+
+/// The first line of every journal this program writes.
+const HEADER: str = "hifz-journal 1"
+
+/// The bytes of `s`, for `std.sys.Fs.write`.
+pub fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push_byte(std.text.byte(s, i))
+    }
+    out
+}
+
+/// `path` can be written on one journal line.
+pub fn journalable(path: str) -> bool {
+    !std.text.contains(path, "\n")
+}
+
+/// The journal for `plan`, with no outcomes yet.
+pub fn write_plan(plan: [hifz.plan.Action]) -> str {
+    let out: str = "${HEADER}\n"
+    for i in 0..plan.len() {
+        out.push("line ${i} ${hifz.plan.op_name(plan[i].op)} ${plan[i].path}\n")
+    }
+    out
+}
+
+/// One outcome line, to be appended to the journal.
+pub fn out_line(seq: u64, outcome: hifz.exec.Outcome, note: str) -> str {
+    "out ${seq} ${hifz.exec.outcome_name(outcome)} ${note}\n"
+}
+
+/// The op a journal line names, or `.None`.
+fn op_of(name: str) -> Option<hifz.plan.Op> {
+    match (name) {
+        "copy" => .Some(hifz.plan.Op.Copy),
+        "skip" => .Some(hifz.plan.Op.Skip),
+        "delete" => .Some(hifz.plan.Op.Delete),
+        "keep" => .Some(hifz.plan.Op.Keep),
+        _ => Option<hifz.plan.Op>.None,
+    }
+}
+
+/// The outcome a journal line names, or `.None`.
+fn outcome_of(name: str) -> Option<hifz.exec.Outcome> {
+    match (name) {
+        "done" => .Some(hifz.exec.Outcome.Done),
+        "skip" => .Some(hifz.exec.Outcome.Skipped),
+        "refuse" => .Some(hifz.exec.Outcome.Refused),
+        _ => Option<hifz.exec.Outcome>.None,
+    }
+}
+
+/// A sequence number from `s`, or `.None`.
+fn seq_of(s: str) -> Option<u64> {
+    let ok: bool = true
+    let n: u64 = 0u64
+    try {
+        n = std.num.parse_u64(s)?
+    } catch {
+        std.Overflow { .. } => ok = false,
+        std.Malformed { .. } => ok = false,
+    }
+    if ok { return .Some(n) }
+    Option<u64>.None
+}
+
+/// Read a journal back. `Err` says what is wrong with it, in one line.
+pub fn parse(text: str) -> Result<Journal, str> {
+    if text.len() == 0 {
+        return Result.Err { error: "the journal is empty" }
+    }
+    if std.text.byte(text, text.len() - 1u64) != 10u8 {
+        return Result.Err { error: "the journal ends mid-line" }
+    }
+    let lines: Vec<PlanLine> = []
+    let outs: Vec<Record> = []
+    let seen: Vec<str> = std.text.split(text, "\n")
+    for i in 0..seen.len() {
+        let l: str = seen[i]
+        if l.len() == 0 { continue }
+        let parts: Vec<str> = std.text.splitn(l, " ", 4)
+        match (parts[0]) {
+            "hifz-journal" => {
+                if i != 0u64 { return Result.Err { error: "the header is not the first line" } }
+                if parts.len() != 2u64 || parts[1] != "1" { return Result.Err { error: "unknown journal version" } }
+            },
+            "line" => {
+                if parts.len() != 4u64 { return Result.Err { error: "a plan line is missing a field" } }
+                let seq: u64 = match (seq_of(parts[1])) {
+                    .Some(n) => n,
+                    .None => return Result.Err { error: "a plan line has no sequence number" },
+                };
+                let op: hifz.plan.Op = match (op_of(parts[2])) {
+                    .Some(o) => o,
+                    .None => return Result.Err { error: "a plan line names an unknown action" },
+                };
+                if seq != lines.len() { return Result.Err { error: "plan lines are out of order" } }
+                lines.push(PlanLine { seq, op, path: parts[3].clone() })
+            },
+            "out" => {
+                if parts.len() < 3u64 { return Result.Err { error: "an outcome line is missing a field" } }
+                let seq: u64 = match (seq_of(parts[1])) {
+                    .Some(n) => n,
+                    .None => return Result.Err { error: "an outcome line has no sequence number" },
+                };
+                let outcome: hifz.exec.Outcome = match (outcome_of(parts[2])) {
+                    .Some(o) => o,
+                    .None => return Result.Err { error: "an outcome line names an unknown outcome" },
+                };
+                let note: str = if parts.len() == 4u64 { parts[3].clone() } else { "" }
+                if seq != outs.len() { return Result.Err { error: "outcomes are out of order" } }
+                if seq >= lines.len() { return Result.Err { error: "an outcome names a line the journal does not have" } }
+                outs.push(Record { seq, outcome, note })
+            },
+            _ => return Result.Err { error: "the journal has a line this program did not write" },
+        }
+    }
+    if !text.starts_with(HEADER) {
+        return Result.Err { error: "the header is not the first line" }
+    }
+    Result.Ok { value: Journal { lines, outs } }
+}
+
+/// The plan a journal describes, with reasons taken from the journal rather than recomputed.
+pub fn plan_of(j: Journal) -> Vec<hifz.plan.Action> {
+    let out: Vec<hifz.plan.Action> = []
+    for i in 0..j.lines.len() {
+        out.push(hifz.plan.Action {
+            path: j.lines[i].path.clone(),
+            op: j.lines[i].op,
+            reason: "from the journal",
+        })
+    }
+    out
+}
+
+/// The steps a journal already decided, in order, ready to hand back to the executor.
+pub fn prior_of(j: Journal) -> Vec<hifz.exec.Step> {
+    let out: Vec<hifz.exec.Step> = []
+    for i in 0..j.outs.len() {
+        let seq: u64 = j.outs[i].seq
+        out.push(hifz.exec.Step {
+            path: j.lines[seq].path.clone(),
+            op: j.lines[seq].op,
+            outcome: j.outs[i].outcome,
+            note: j.outs[i].note.clone(),
+        })
+    }
+    out
+}
+
+/// The journal text with `steps` appended, one outcome line each, for the lines not yet decided.
+pub fn with_outcomes(j: Journal, steps: [hifz.exec.Step]) -> str {
+    let out: str = ""
+    for i in 0..j.lines.len() {
+        out.push("line ${i} ${hifz.plan.op_name(j.lines[i].op)} ${j.lines[i].path}\n")
+    }
+    for i in 0..j.outs.len() {
+        out.push(out_line(j.outs[i].seq, j.outs[i].outcome, j.outs[i].note))
+    }
+    for i in j.outs.len()..steps.len() {
+        out.push(out_line(i, steps[i].outcome, steps[i].note.clone()))
+    }
+    "${HEADER}\n${out}"
+}

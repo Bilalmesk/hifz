@@ -23,7 +23,10 @@ impl verify.Model<W, Act> for HifzExecModel {
             out.push(Act.Freeze)
             return
         }
-        if s.stopped != 0u8 { return }
+        if s.stopped != 0u8 {
+            out.push(Act.Resume)
+            return
+        }
         for i in 0..NPATH {
             if pending(s, i) {
                 out.push(Act.Apply { i: i.to_u8() })
@@ -112,6 +115,15 @@ impl verify.Model<W, Act> for HifzExecModel {
                 if s.phase != 1u8 || s.stopped != 0u8 { return Option<W>.None }
                 .Some(W { stopped: 1u8, ..s })
             },
+            Act.Resume => {
+                if s.phase != 1u8 || s.stopped == 0u8 { return Option<W>.None }
+                if m.variant == 4u8 {
+                    // A resume that rebuilds the journal from the plan and loses the outcomes.
+                    .Some(W { stopped: 0u8, journal: 0u64, ..s })
+                } else {
+                    .Some(W { stopped: 0u8, ..s })
+                }
+            },
         }
     }
 
@@ -151,6 +163,7 @@ impl verify.Named<Act> for HifzExecModel {
             Act.Apply { i } => "apply ${path_name(i.to_u64())}",
             Act.Appear { i } => "appear ${path_name(i.to_u64())}",
             Act.Stop => "stop",
+            Act.Resume => "resume",
         }
     }
 }
@@ -220,6 +233,13 @@ test "gate: keep and skip applied as deletes are caught" {
 test "gate: applying without recording is caught" {
     let p: verify.Proof<hifz.exec_model.Act> = report(3u8, "hifz-exec-gate-record")
     verify.breaks("unrecorded_apply", p.clone(), kind: Option.Some(verify.FailureKind.Custom("applied_without_record"))).assert_caught()
+}
+
+/// Gate: a resume that forgets what the earlier run recorded must be caught. The record is the
+/// only thing that survives a stop, so losing it is losing the run.
+test "gate: a resume that forgets the record is caught" {
+    let p: verify.Proof<hifz.exec_model.Act> = report(4u8, "hifz-exec-gate-resume")
+    verify.breaks("resume_forgets", p.clone(), kind: Option.Some(verify.FailureKind.Custom("applied_without_record"))).assert_caught()
 }
 
 fn d(path: str) -> hifz.plan.Entry {

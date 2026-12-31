@@ -3,9 +3,10 @@
 A sync planner and executor whose exclusion rule is proved, not tested.
 
 hifz (حفظ, preservation) reads a source tree and a destination tree, applies the exclusion rules in
-force, prints the plan, and can run that plan over a snapshot of the destination while recording
-every line it attempts. **It does not touch the disk.** The plan is a proposal; the executor applies
-it to an in-memory copy and leaves a record; nothing on your filesystem changes in this slice.
+force, prints the plan, writes that plan to a journal, and runs it over a snapshot of the destination
+while recording every line it attempts — and can stop anywhere and resume from the record. **It does
+not touch the trees.** The plan is a proposal; the executor applies it to an in-memory copy; the only
+file this program writes is the journal you name on the command line.
 
 The reason the project exists is one rule:
 
@@ -69,7 +70,8 @@ sets. From every tree pair the checker freezes a plan and then runs the executor
 - it **records** a line and then **applies** it, in any order it likes;
 - a file may **appear** in the destination after the plan was made (another process writing a
   marker, which is the case that separates a plan-time guard from a live one);
-- it may **stop** at any point, and a stopped run takes no further action.
+- it may **stop** at any point, and a stopped run takes no further action;
+- it may **resume**, which returns it to exactly the state it was in before the stop.
 
 | invariant | what it says |
 | --- | --- |
@@ -78,8 +80,14 @@ sets. From every tree pair the checker freezes a plan and then runs the executor
 | `applied_without_record` | a line was applied that the record does not name |
 
 ```
-proved: 22795 states, 40964 edges, depth 14
+proved: 22795 states, 52180 edges, depth 15
 ```
+
+Resume is in the model, and it adds edges but not states: resuming puts the world back in the state
+it was in before the stop, which the walk had already visited. That is the argument for why a resume
+cannot introduce a hazard the proof does not cover — the state it continues from is one the checker
+has already explored from. What resume *can* break is the record, and the fifth gate is exactly
+that.
 
 Every state reachable from the initial states was visited and every invariant held in all of them.
 Both walks are exhaustive, so both verdicts are `Proved` and not `Bounded`.
@@ -88,7 +96,7 @@ The executor model is smaller than the core model on purpose: it has to carry th
 applied set and the killed set, and three paths keep the walk exhaustive in a few seconds. The core
 model carries the wider world.
 
-### The checker is not vacuous: four gates
+### The checker is not vacuous: five gates
 
 A proof from a checker that cannot fail is worth nothing. Each gate is a test that asserts the
 checker catches a specific wrong implementation, with the invariant it is supposed to break, and the
@@ -100,8 +108,9 @@ test fails if the mutation survives. If someone weakens a model, the gate goes r
 | executor 1 | the delete guard computed once, at plan time | `protected_deleted` after 5 steps: `dst photos = 2; freeze; record photos; appear photos/.nobackup; apply photos` |
 | executor 2 | `skip` and `keep` lines applied as deletes | `deleted_beyond_plan` after 5 steps: `src photos = 1; dst photos = 1; freeze; record photos; apply photos` |
 | executor 3 | a line applied without recording it first | `applied_without_record` after 3 steps: `src photos = 1; freeze; apply photos` |
+| executor 4 | a resume that rebuilds the journal and loses the outcomes | `applied_without_record` after 6 steps: `src photos = 1; freeze; record photos; apply photos; stop; resume` |
 
-Gate 1 is the one that matters most: it is the difference between a guard that reads the plan and a
+Gate `executor 1` is the one that matters most: it is the difference between a guard that reads the plan and a
 guard that reads the world. The witness is exactly the hazard — a marker appears inside a directory
 the plan had marked for deletion, and an executor that trusts its snapshot deletes the marker.
 
@@ -129,6 +138,34 @@ The CLI hands the executor the same trees it planned from, and reads the destina
 before applying, so the two differ only if something changed in between — which is the case the
 guard exists for.
 
+## The record, and resuming
+
+`journal.blood` is the record on disk, and it is deliberately dumb text:
+
+```
+hifz-journal 1
+line 0 delete junk
+line 1 skip notes
+out 0 done
+```
+
+- **One line per action, one line per outcome**, in plan order. A path is the rest of its line, so a
+  path with a space in it is fine; a path with a newline in it is refused at the point the journal is
+  written, because it cannot be represented on one line.
+- **A damaged journal is refused, not repaired.** A file whose last line is unfinished, whose header
+  is wrong or missing, whose lines are out of order, or which names an action this program does not
+  write comes back as one error line and exit 1. A half-written record is not a record.
+- **Written through a temporary file and renamed**, so the journal on disk is either the old one or
+  the new one, never half of either.
+- **Resume plans nothing.** The plan comes from the record; the trees are only read to re-check the
+  guard and to see what is there now. A marker that appeared while the run was stopped still stops
+  the delete on resume.
+
+The property that matters is checked as a test over every stop point: for a plan of eight lines, a
+run stopped after 0, 1, 2 … 8 lines and then resumed ends with exactly the tree an uninterrupted run
+ends with, and with every line decided once. That is a test, not a proof — the proof for the run is
+the model above.
+
 ## What is not proved
 
 - **The disk.** The executor applies to an in-memory snapshot. There is no `fsync`, no partial-write
@@ -141,6 +178,13 @@ guard exists for.
   across directories on purpose.
 - **A kind change after the plan is not modelled.** If a path is a file at plan time and a directory
   at apply time, the executor refuses the copy; the model does not have that case.
+- **The journal is not fsynced.** It is written through a temporary file and renamed, which protects
+  the file from being half-written by this program, but nothing here says the rename survived a power
+  cut. There is no durability proof.
+- **The journal records actions and outcomes, not reasons.** A resumed line's note says it came from
+  the record; the plan's own reason for that line is not carried.
+- **The snapshot is not in the journal.** A resumed run measures "appeared since the plan" from the
+  resume point, not from the original plan.
 - **An unprotected file that appears inside a directory the plan deletes is deleted with it.** That
   is not an exclusion violation and the record says how many such entries went, but it is data loss
   and it is not prevented.
@@ -182,11 +226,13 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 21 tests: unit, two model checks, four gates, property tests
+blood test                      # 30 tests: unit, two model checks, five gates, property tests
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
+blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point
 blood build --release -o hifz
-./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]... [--simulate [--limit N]]
+./hifz SOURCE DEST [--exclude PATH]... [--exclude-if-present NAME]... \
+       [--simulate [--limit N]] [--journal PATH] [--resume PATH]
 ```
 
 `verify`, the model-checking library, is a test dependency fetched from the Blood repository at the
@@ -225,18 +271,43 @@ skip   skip   notes  (directory on both sides)
 recorded 2 of 8 lines: 1 done, 0 refused, 1 skipped; stopped early
 ```
 
-Exit codes: 0 plan printed, 1 a tree could not be read, 2 bad arguments.
+With `--journal P`, the same run writes the plan to `P` first, so a run that dies before it starts
+still leaves what it was going to do:
+
+```
+$ ./hifz /tmp/demo/src /tmp/demo/dst --exclude-if-present .nobackup --journal /tmp/demo/journal.txt
+...
+journal: /tmp/demo/journal.txt (8 lines)
+```
+
+And `--resume P` continues from that record, appending outcomes as it goes:
+
+```
+$ ./hifz /tmp/demo/src /tmp/demo/dst --exclude-if-present .nobackup --resume /tmp/demo/journal.txt --limit 2
+run /tmp/demo/src -> /tmp/demo/dst (resumed from /tmp/demo/journal.txt; the trees are not touched)
+rules: --exclude-if-present .nobackup
+done   delete junk  (deleted)
+skip   skip   notes  (from the journal)
+recorded 2 of 8 lines: 1 done, 0 refused, 1 skipped; stopped early
+```
+
+Running the same command again picks up at line 2 and finishes. A journal that ends mid-line is
+refused with `hifz: the journal ends mid-line` and exit 1.
+
+Exit codes: 0 plan printed, 1 a tree or journal could not be read or written, 2 bad arguments.
 
 ## Layout
 
 | file | what it holds |
 | --- | --- |
 | `plan.blood` | the decision core: pure, no I/O, no clock, no environment |
-| `exec.blood` | the executor: apply a plan to a snapshot, record every line, refuse when the live tree disagrees |
+| `exec.blood` | the executor: apply a plan to a snapshot, record every line, refuse when the live tree disagrees, resume from a record |
+| `journal.blood` | the record on disk: write the plan, append outcomes, read it back, refuse a damaged one |
 | `proof.blood` | the core model's world: paths, rule sets, tree encoding, the specification, the wrong engine |
 | `exec_model.blood` | the executor model's world: recording, applying, appearing, stopping |
 | `proof_tests.blood` | the core model check and its gate |
-| `exec_tests.blood` | the executor model check, its three gates, and the executor's own tests |
+| `exec_tests.blood` | the executor model check, its four gates, and the executor's own tests |
+| `journal_tests.blood` | the journal round-trip, its refusals, and resume over every stop point |
 | `plan_tests.blood` | examples, including the rclone case and the nested-exclusion case |
 | `properties_tests.blood` | random tree pairs, a second reading of the rule, the vacuity guard |
 | `main.blood` | the CLI: read two trees, print the plan or the run, write nothing |

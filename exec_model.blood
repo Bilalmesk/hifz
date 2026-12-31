@@ -239,6 +239,7 @@ pub enum Act {
     Apply { i: u8 },
     Appear { i: u8 },
     Stop,
+    Resume,
 }
 
 /// Which executor the model runs.

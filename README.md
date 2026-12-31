@@ -374,7 +374,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 44 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 45 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

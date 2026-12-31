@@ -86,6 +86,28 @@ fn rules_line(rules: hifz.plan.Rules) -> str {
     out
 }
 
+/// The snapshot executor's resume, wired the way this CLI wires it.
+///
+/// A resumed run plans nothing, so the expectations come from the record and not from a snapshot the
+/// run does not have. This is a function rather than three lines inside `resume_from` so that a test
+/// can call the same wiring the CLI calls: a test that builds its own inputs cannot catch a caller
+/// that hands the executor the wrong ones, and that is exactly the bug this replaced.
+fn resume_snapshot(
+    src: [hifz.plan.Entry],
+    live: [hifz.plan.Entry],
+    rules: hifz.plan.Rules,
+    j: hifz.journal.Journal,
+    acts: [hifz.plan.Action],
+    prior: [hifz.exec.Step],
+    limit: u64,
+) -> hifz.exec.Run {
+    let expected: Vec<Option<hifz.exec.Expect>> = []
+    for k in 0..j.lines.len() {
+        expected.push(j.lines[k].expect)
+    }
+    hifz.exec.resume(src, live, live, rules, acts, prior, limit, expected)
+}
+
 /// Run the journal on disk, or `.None` when it could not be done.
 fn disk_run(src: str, dst: str, rules: hifz.plan.Rules, path: str, j: hifz.journal.Journal, limit: u64) -> Option<hifz.disk.Done> needs { std.sys.Fs } {
     let out: Option<hifz.disk.Done> = Option<hifz.disk.Done>.None
@@ -152,12 +174,7 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
         }
         hifz.exec.Run { steps: done.steps, stopped: done.stopped, dst: [] }
     } else {
-        // A resumed run plans nothing, so the expectations come from the record, not from a snapshot.
-        let expected: Vec<Option<hifz.exec.Expect>> = []
-        for k in 0..j.lines.len() {
-            expected.push(j.lines[k].expect)
-        }
-        hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit, expected)
+        resume_snapshot(src_entries, live, rules, j, acts, prior, limit)
     }
     let wrote: bool = true
     if !apply_mode {
@@ -363,4 +380,40 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.IoError { .. } => return 1u8,
     }
     0u8
+}
+
+/// The seam between the CLI and the executor, tested the way the CLI uses it: a journal read from
+/// disk, and a live tree that changed while the run was stopped. A library test that builds its own
+/// arguments cannot catch this class of bug, because it supplies the caller's mistake for the caller.
+test "the resume path hands the executor the record's expectation, not an invented snapshot" {
+    let src: Vec<hifz.plan.Entry> = []
+    let plan: Vec<hifz.plan.Action> = [hifz.plan.Action { path: "dir", op: hifz.plan.Op.Delete, reason: "only at the destination" }]
+    let rules: hifz.plan.Rules = hifz.plan.Rules { exclude_if_present: [], exclude: [] }
+    let snap: Vec<hifz.plan.Entry> = [
+        hifz.plan.Entry { path: "dir", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
+        hifz.plan.Entry { path: "dir/a.txt", kind: hifz.plan.Kind.File, size: 1u64, mtime: 1i64 },
+    ]
+    let text: str = hifz.journal.write_plan(plan, "/src", "/dst", rules, snap)
+    let j: hifz.journal.Journal = match (hifz.journal.parse(text)) {
+        Result.Ok(v) => v,
+        Result.Err(why) => {
+            dbg(why)
+            assert false
+            return
+        },
+    }
+    let acts: Vec<hifz.plan.Action> = hifz.journal.plan_of(j)
+    let prior: Vec<hifz.exec.Step> = hifz.journal.prior_of(j)
+    // The tree as it is now: a file appeared while the run was stopped.
+    let live: Vec<hifz.plan.Entry> = [
+        hifz.plan.Entry { path: "dir", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
+        hifz.plan.Entry { path: "dir/a.txt", kind: hifz.plan.Kind.File, size: 1u64, mtime: 1i64 },
+        hifz.plan.Entry { path: "dir/late.txt", kind: hifz.plan.Kind.File, size: 1u64, mtime: 2i64 },
+    ]
+    let run: hifz.exec.Run = resume_snapshot(src, live, rules, j, acts, prior, 100u64)
+    assert hifz.exec.count(run, hifz.exec.Outcome.Refused) == 1u64
+    assert hifz.exec.count(run, hifz.exec.Outcome.Done) == 0u64
+    // The unchanged tree, through the same wiring, runs.
+    let quiet: hifz.exec.Run = resume_snapshot(src, snap, rules, j, acts, prior, 100u64)
+    assert hifz.exec.count(quiet, hifz.exec.Outcome.Done) == 1u64
 }

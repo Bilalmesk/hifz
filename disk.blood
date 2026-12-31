@@ -206,7 +206,22 @@ fn copy_one(
     }
 }
 
-/// Delete the destination entry at `rel`, if nothing at or under it is protected.
+/// How many `/` a relative path has, which is how deep it sits under the root.
+fn depth_of(p: str) -> u64 {
+    let d: u64 = 0u64
+    for i in 0..p.len() {
+        if std.text.byte(p, i) == 47u8 { d += 1u64 }
+    }
+    d
+}
+
+/// Delete the destination entry at `rel`, one entry at a time, deepest first.
+///
+/// Nothing in this path is recursive. A file goes with `unlink`; a directory goes with `rmdir`, which
+/// only succeeds when the directory is empty. So an entry that appears inside a directory after the
+/// guard's walk makes that directory's removal fail (not empty) instead of being carried away with
+/// it, which is what a recursive delete does. Every entry is checked against the rule as it is
+/// removed, not once for the whole subtree.
 fn delete_one(
     src: [hifz.plan.Entry],
     live: [hifz.plan.Entry],
@@ -223,21 +238,66 @@ fn delete_one(
         .Some(why) => return hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "protected in the live tree: ${why}" },
         .None => (),
     }
-    let target: str = hifz.plan.join(dst_root, rel)
-    let ok: bool = true
-    try {
-        if hifz.plan.is_dir(rel, live) {
-            std.sys.Fs.remove_tree(target)?
-        } else {
-            std.sys.Fs.remove(target)?
+    // The entries this line takes: `rel` itself and everything under it, as the guard's walk saw
+    // them. They are removed from the deepest level up, so a directory is only reached once its
+    // contents are gone.
+    let victims: Vec<hifz.plan.Entry> = []
+    let deepest: u64 = depth_of(rel)
+    for i in 0..live.len() {
+        if hifz.plan.within(live[i].path, rel) {
+            victims.push(hifz.plan.Entry {
+                path: live[i].path.clone(),
+                kind: live[i].kind,
+                size: live[i].size,
+                mtime: live[i].mtime,
+            })
+            let d: u64 = depth_of(live[i].path)
+            if d > deepest { deepest = d }
         }
-    } catch {
-        std.sys.IoError { .. } => ok = false,
     }
-    if ok {
-        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Done, note: "deleted" }
-    } else {
-        hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "the delete failed" }
+    let removed: u64 = 0u64
+    let refused: Option<str> = Option<str>.None
+    for k in 0..deepest + 1u64 {
+        let level: u64 = deepest - k
+        for i in 0..victims.len() {
+            if refused.is_some() { break }
+            let path: str = victims[i].path
+            if depth_of(path) != level { continue }
+            // The rule again, for this entry, at the moment it is about to go.
+            match (hifz.plan.protected(path, src, live, rules)) {
+                .Some(why) => refused = .Some("${path} is protected in the live tree: ${why}"),
+                .None => (),
+            }
+            if refused.is_some() { break }
+            let target: str = hifz.plan.join(dst_root, path)
+            let gone: bool = true
+            try {
+                std.sys.Fs.remove(target)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    match (kind) {
+                        // Something removed it between the walk and this line: nothing to do.
+                        std.sys.IoKind.NotFound => (),
+                        _ => {
+                            refused = .Some("${path} could not be removed: ${std.sys.IoKind.message(kind)}")
+                            gone = false
+                        },
+                    }
+                },
+            }
+            if gone { removed += 1u64 }
+        }
+        if refused.is_some() { break }
+    }
+    match (refused) {
+        .Some(why) => hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Refused, note: "stopped: ${why}" },
+        .None => {
+            if removed > 1u64 {
+                hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Done, note: "deleted ${removed} entries, one at a time" }
+            } else {
+                hifz.exec.Step { path: rel.clone(), op, outcome: hifz.exec.Outcome.Done, note: "deleted" }
+            }
+        },
     }
 }
 

@@ -210,6 +210,10 @@ the model above.
 
 `disk.blood` is the same plan and the same guard, with real effects:
 
+- **A delete is taken apart, not removed wholesale.** Every entry under the planned path is removed
+  deepest first: files with `unlink`, directories with `rmdir`. Nothing is recursive, so a directory
+  only disappears once it is empty, and an entry that appeared in the guard's window makes its
+  directory's removal fail instead of going with it.
 - **Record, then act, then record.** For every line: `intent <seq>` goes to the journal, then the
   effect, then the outcome. A run killed in between leaves an intent with no outcome, and a resume
   re-runs that line — safe because every effect is either idempotent (deleting what is already gone,
@@ -265,9 +269,23 @@ proved, and the tests were written by the same person as the executor.
   (record, then act); what is tested is the disk path, including a run stopped after one effect and
   resumed, a dangling intent, a marker appearing between plan and apply, and a copy onto the wrong
   kind. There is no `fsync` of file data and no durability proof for the rename.
-- **The guard and the syscall are not one step.** The destination is checked, then the effect runs;
-  something can appear in that window. It is narrow, and a protected entry that appears before the
-  check is caught, but the window exists.
+- **The guard and the syscall are not one step.** The destination is checked, then the effect runs,
+  so something can appear in that window. Deletes are narrowed as far as this design goes without it:
+  nothing in the delete path is recursive, every entry is checked against the rule as it is removed
+  rather than once for the subtree, and a directory is removed with `rmdir`, which only succeeds when
+  it is empty. So an entry that appears inside a directory in the window makes that directory's
+  removal fail instead of being carried away with it, and the recursive-delete class of loss is gone.
+  The race itself remains: a protected file that appears between the check and its own `unlink` is
+  deleted, because those are still two steps.
+- **Closing that race needs a per-platform effect layer, which is not built.** The check and the
+  delete become one step with `unlinkat` relative to a nofollow directory fd. Blood does make that
+  available to a program: it is not a toolchain limit, it is the package's `.Ffi` capability, which
+  this package does not declare. It is not declared yet because `unlinkat` is POSIX: the tool is meant
+  to run on Windows, where the equivalent is a different call, so closing the race here and leaving it
+  open there would make the strongest claim platform-dependent. The fix is a per-platform effect layer
+  designed on purpose, not a flag flipped in the delete path. Measured while deciding it: a throwaway
+  package declaring `ffi: Ffi {}` compiled and ran a real check-then-`unlinkat` on a directory fd
+  (`open_dir`, `DirFd.unlink_at`, `close_quiet`), so the next person does not have to repeat it.
 - **The journal is appended, not rewritten, and that trade has a cost.** The plan is written once and
   every intent and outcome is added at the end, so a run of n lines writes O(n) bytes instead of the
   O(n²) the whole-file rewrite cost. What is lost is the rename per line: a crash during an append can
@@ -335,7 +353,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 38 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 39 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

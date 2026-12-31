@@ -185,6 +185,34 @@ test "a dangling intent is re-run and recorded"{ provide { std.sys.SystemFs } {
     }
 }
 
+/// A delete takes a tree apart one entry at a time, deepest first, and a directory only goes once it
+/// is empty. Nothing in the path is recursive, so an entry that is not in the walk cannot be carried
+/// away with a directory.
+test "a delete takes a nested tree apart one entry at a time"{ provide { std.sys.SystemFs } {
+    let root: str = fresh("nested")
+    let src: str = "${root}/src"
+    let dst: str = "${root}/dst"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.make_dir_all("${dst}/dir/sub")?
+    put("${dst}/dir/a.txt", "a")?
+    put("${dst}/dir/sub/b.txt", "b")?
+    let src_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(src)?
+    let dst_entries: Vec<hifz.plan.Entry> = hifz.disk.entries_of_root(dst)?
+    let rules: hifz.plan.Rules = no_rules()
+    let plan: Vec<hifz.plan.Action> = hifz.plan.plan(src_entries, dst_entries, rules)
+    // The plan names the directory once and nothing under it: one line, four entries on disk.
+    assert hifz.plan.count(plan, hifz.plan.Op.Delete) == 1u64
+    let journal_path: str = "${root}/journal.txt"
+    put(journal_path, hifz.journal.write_plan(plan, src, dst, rules))?
+    let j: hifz.journal.Journal = hifz.journal.of_plan(plan, src, dst, rules)
+    let done: hifz.disk.Done = hifz.disk.apply(src, dst, rules, journal_path, j, 100u64)?
+    assert hifz.disk.count(done, hifz.exec.Outcome.Done) == 1u64
+    assert !there("${dst}/dir")
+    let text: str = std.sys.Fs.read_text(journal_path)?
+    assert std.text.contains(text, "out 0 done deleted 4 entries, one at a time")
+    }
+}
+
 test "a copy onto the other kind is refused, and nothing is touched"{ provide { std.sys.SystemFs } {
     let root: str = fresh("clash")
     let src: str = "${root}/src"

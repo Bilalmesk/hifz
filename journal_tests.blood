@@ -14,6 +14,11 @@ fn f(path: str, size: u64, mtime: i64) -> hifz.plan.Entry {
     hifz.plan.Entry { path: path.clone(), kind: hifz.plan.Kind.File, size, mtime }
 }
 
+fn no_expect() -> Vec<Option<hifz.exec.Expect>> {
+    let out: Vec<Option<hifz.exec.Expect>> = []
+    out
+}
+
 fn no_entries() -> Vec<hifz.plan.Entry> {
     let out: Vec<hifz.plan.Entry> = []
     out
@@ -148,7 +153,7 @@ test "a delete line carries what the plan expects to find, and reads back" {
             return
         },
     }
-    let e: hifz.journal.Expect = match (j.lines[0].expect) {
+    let e: hifz.exec.Expect = match (j.lines[0].expect) {
         .Some(x) => x,
         .None => {
             assert false
@@ -161,12 +166,12 @@ test "a delete line carries what the plan expects to find, and reads back" {
         hifz.plan.Entry { path: "junk/a.bin", kind: hifz.plan.Kind.File, size: 3u64, mtime: 1i64 },
         hifz.plan.Entry { path: "junk", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
     ]
-    assert hifz.journal.expect_of("junk", same).digest == e.digest
+    assert hifz.exec.expect_of("junk", same).digest == e.digest
     let other: Vec<hifz.plan.Entry> = [
         hifz.plan.Entry { path: "junk", kind: hifz.plan.Kind.Dir, size: 0u64, mtime: 0i64 },
         hifz.plan.Entry { path: "junk/b.bin", kind: hifz.plan.Kind.File, size: 3u64, mtime: 1i64 },
     ]
-    assert hifz.journal.expect_of("junk", other).digest != e.digest
+    assert hifz.exec.expect_of("junk", other).digest != e.digest
 }
 
 test "a journal that ends mid-line is refused, not guessed at" {
@@ -228,7 +233,7 @@ test "a run stopped anywhere and resumed lands where one run lands" {
         let first: hifz.exec.Run = hifz.exec.apply(src, live, live, rules, plan, k)
         // The disk a resume reads has the earlier run's effects on it, so the live tree it is
         // handed is the one the first run left.
-        let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64)
+        let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64, no_expect())
         assert rest.steps.len() == plan.len()
         assert !rest.stopped
         assert same_tree(rest.dst, whole.dst)
@@ -244,7 +249,7 @@ test "a resume keeps the earlier decisions" {
     let first: hifz.exec.Run = hifz.exec.apply(src, live, live, rules, plan, 1u64)
     assert first.stopped
     assert first.steps.len() == 1u64
-    let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64)
+    let rest: hifz.exec.Run = hifz.exec.resume(src, live, first.dst, rules, plan, first.steps, 100u64, no_expect())
     assert rest.steps.len() == 3u64
     assert rest.steps[0].path == first.steps[0].path
     assert rest.dst.len() == 0u64
@@ -261,7 +266,7 @@ test "a resume re-checks the live tree" {
     assert first.stopped
     assert first.steps.len() == 0u64
     let moved: Vec<hifz.plan.Entry> = [d("photos"), f("photos/old.txt", 1u64, 1i64), f("photos/.nobackup", 0u64, 9i64)]
-    let rest: hifz.exec.Run = hifz.exec.resume(src, snap, moved, rules, plan, first.steps, 100u64)
+    let rest: hifz.exec.Run = hifz.exec.resume(src, snap, moved, rules, plan, first.steps, 100u64, no_expect())
     assert hifz.exec.count(rest, hifz.exec.Outcome.Refused) == 1u64
     assert has(rest.dst, "photos/.nobackup")
 }

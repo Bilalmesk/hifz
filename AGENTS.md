@@ -6,7 +6,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 State of the work, so a fresh agent needs no summary:
 
-- Head of `main` is the truth. `blood check`, `blood test` (42 tests) and `blood lint` (0 findings)
+- Head of `main` is the truth. `blood check`, `blood test` (44 tests) and `blood lint` (0 findings)
   all pass on a fresh clone; do that before and after any change.
 - Build needs Blood 0.0.28 and Clang 16+; the README pins the version and `package.blood` carries it.
   On this machine: `export LD_LIBRARY_PATH=/workspace/hifz-build/llvm/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH`

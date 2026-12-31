@@ -228,7 +228,7 @@ fn delete_one(
     dst_root: str,
     rel: str,
     rules: hifz.plan.Rules,
-    expected: Option<hifz.journal.Expect>,
+    expected: Option<hifz.exec.Expect>,
 ) -> hifz.exec.Step needs { std.sys.Fs } {
     let op: hifz.plan.Op = hifz.plan.Op.Delete
     match (hifz.plan.kind_in(rel, live)) {
@@ -244,7 +244,7 @@ fn delete_one(
     // lives in the journal and not in the executor's arguments. A mismatch refuses the whole line
     // before anything is removed: a line that deletes three of four entries and stops is worse than
     // one that deletes none.
-    let found: hifz.journal.Expect = hifz.journal.expect_of(rel, live)
+    let found: hifz.exec.Expect = hifz.exec.expect_of(rel, live)
     match (expected) {
         .Some(e) => {
             if e.count != found.count || e.digest != found.digest {

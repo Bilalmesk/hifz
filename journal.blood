@@ -13,22 +13,13 @@
 ///     out 0 done
 namespace hifz.journal
 
-/// What a delete line expects to find under its path when it runs: how many entries, and a digest of
-/// their names in sorted order. The plan records it, the executor compares it, and a resumed run
-/// compares it too, because the record is the only thing that knows what the plan saw.
-@derive(Eq, Copy)
-pub struct Expect {
-    pub count: u64,
-    pub digest: u64,
-}
-
 /// One plan line as the journal holds it.
 pub struct PlanLine {
     pub seq: u64,
     pub op: hifz.plan.Op,
     pub path: str,
     /// Present on delete lines, absent on the rest.
-    pub expect: Option<Expect>,
+    pub expect: Option<hifz.exec.Expect>,
 }
 
 /// One outcome as the journal holds it.
@@ -63,33 +54,6 @@ pub fn bytes_of(s: str) -> Vec<u8> {
     out
 }
 
-/// The entries `path` covers in `dst`: itself and everything under it, names in sorted order.
-fn names_under(path: str, dst: [hifz.plan.Entry]) -> Vec<str> {
-    let names: Vec<str> = []
-    for i in 0..dst.len() {
-        if hifz.plan.within(dst[i].path, path) {
-            names.push(dst[i].path.clone())
-        }
-    }
-    names.sort()
-    names
-}
-
-/// FNV-1a over the names, one byte at a time, with a newline between them so that two names cannot
-/// run together into a third. Wrapping on purpose: a digest is not arithmetic.
-@overflow(wrap)
-fn digest_of(names: [str]) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    for i in 0..names.len() {
-        let n: str = names[i]
-        for k in 0..n.len() {
-            h = (h ^ n.byte(k).to_u64()) * 1099511628211u64
-        }
-        h = (h ^ 10u64) * 1099511628211u64
-    }
-    h
-}
-
 /// `v` as sixteen lowercase hex digits.
 fn hex16(v: u64) -> str {
     let out: str = ""
@@ -119,12 +83,6 @@ fn parse_hex16(s: str) -> Option<u64> {
     Option<u64>.Some(v)
 }
 
-/// What a delete of `path` expects to find in the destination the plan was made from.
-pub fn expect_of(path: str, dst: [hifz.plan.Entry]) -> Expect {
-    let names: Vec<str> = names_under(path, dst)
-    Expect { count: names.len(), digest: digest_of(names) }
-}
-
 /// `path` can be written on one journal line.
 pub fn journalable(path: str) -> bool {
     !std.text.contains(path, "\n")
@@ -135,7 +93,7 @@ pub fn write_plan(plan: [hifz.plan.Action], src: str, dst: str, rules: hifz.plan
     let out: str = header_of(src, dst, rules)
     for i in 0..plan.len() {
         if plan[i].op is hifz.plan.Op.Delete {
-            let e: Expect = expect_of(plan[i].path, snapshot)
+            let e: hifz.exec.Expect = hifz.exec.expect_of(plan[i].path, snapshot)
             out.push("line ${i} delete ${e.count} ${hex16(e.digest)} ${plan[i].path}\n")
         } else {
             out.push("line ${i} ${hifz.plan.op_name(plan[i].op)} ${plan[i].path}\n")
@@ -282,7 +240,7 @@ pub fn parse(text: str) -> Result<Journal, str> {
                     .None => return Result.Err { error: "a plan line names an unknown action" },
                 };
                 let path: str = ""
-                let expect: Option<Expect> = Option<Expect>.None
+                let expect: Option<hifz.exec.Expect> = Option<hifz.exec.Expect>.None
                 if op is hifz.plan.Op.Delete {
                     if parts.len() != 6u64 { return Result.Err { error: "a delete line does not say what it expects to find" } }
                     let count: u64 = match (seq_of(parts[3])) {
@@ -293,7 +251,7 @@ pub fn parse(text: str) -> Result<Journal, str> {
                         .Some(d) => d,
                         .None => return Result.Err { error: "a delete line has no entry digest" },
                     };
-                    expect = .Some(Expect { count, digest })
+                    expect = .Some(hifz.exec.Expect { count, digest })
                     path = parts[5].clone()
                 } else {
                     if parts.len() != 4u64 { return Result.Err { error: "a plan line is missing a field" } }
@@ -352,10 +310,10 @@ pub fn parse(text: str) -> Result<Journal, str> {
 pub fn of_plan(plan: [hifz.plan.Action], src: str, dst: str, rules: hifz.plan.Rules, snapshot: [hifz.plan.Entry]) -> Journal {
     let lines: Vec<PlanLine> = []
     for i in 0..plan.len() {
-        let expect: Option<Expect> = if plan[i].op is hifz.plan.Op.Delete {
-            .Some(expect_of(plan[i].path, snapshot))
+        let expect: Option<hifz.exec.Expect> = if plan[i].op is hifz.plan.Op.Delete {
+            .Some(hifz.exec.expect_of(plan[i].path, snapshot))
         } else {
-            Option<Expect>.None
+            Option<hifz.exec.Expect>.None
         }
         lines.push(PlanLine { seq: i, op: plan[i].op, path: plan[i].path.clone(), expect })
     }

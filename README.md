@@ -59,7 +59,8 @@ set of entries removed is always a subset of what the plan recorded. That holds 
 because the expectation is in the record rather than in memory. The snapshot executor compares the
 live subtree against the destination snapshot it was handed; the disk executor compares it against the
 record, which is the same set said the same way. A refusal reads, for example: `the destination
-changed since the plan: 1 entry recorded for this line, 2 entries there now; nothing was deleted`.
+changed since the plan: 1 entry recorded for this line, 2 entries there now; nothing was deleted`, and
+the same number of entries with different names is refused too.
 
 The executor's guard is one rule: **a delete is refused when the live destination disagrees with the
 plan**, meaning the path or anything under it is protected in the live tree at the moment of the
@@ -373,7 +374,7 @@ something later.
 
 ```sh
 blood check                     # typecheck and ownership
-blood test                      # 42 tests: unit, two model checks, five gates, property tests, disk
+blood test                      # 44 tests: unit, two model checks, five gates, property tests, disk
 blood test 'hifz.proof_tests'   # the core model alone
 blood test 'hifz.exec_tests'    # the executor model, the gates and the executor tests
 blood test 'hifz.journal_tests' # the journal, the refusals, and resume over every stop point

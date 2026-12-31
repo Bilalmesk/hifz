@@ -152,7 +152,12 @@ fn resume_from(path: str, src: str, dst: str, rules: hifz.plan.Rules, limit: u64
         }
         hifz.exec.Run { steps: done.steps, stopped: done.stopped, dst: [] }
     } else {
-        hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit)
+        // A resumed run plans nothing, so the expectations come from the record, not from a snapshot.
+        let expected: Vec<Option<hifz.exec.Expect>> = []
+        for k in 0..j.lines.len() {
+            expected.push(j.lines[k].expect)
+        }
+        hifz.exec.resume(src_entries, live, live, rules, acts, prior, limit, expected)
     }
     let wrote: bool = true
     if !apply_mode {
